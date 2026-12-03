@@ -20,7 +20,7 @@ public partial class TrainingEntry : Node3D
     private Node3D? course, grid;
     private string courseKey = "", task = "";
     private LoopTrack geometry = null!, track = null!;
-    private float verge;
+    private bool learnerOutside;
     private RaceRules rules = null!;
     private EpisodeScore score = null!;
     private VehicleHandle[] cars = [];
@@ -74,11 +74,11 @@ public partial class TrainingEntry : Node3D
             else if (active)
             {
                 var progress = rules.Get(cars[0].Id);
-                bool validBefore = progress.CurrentLapValid;
-                int lapsBefore = progress.Laps;
+                int validBefore = progress.ValidLaps;
+                bool alreadyFinished = progress.Finished;
                 rules.Advance(delta);
                 Refresh(establish: false);
-                score.Tick(track, rules, field, validBefore, lapsBefore, routes[0], (float)delta);
+                score.Tick(track, rules, field, validBefore, alreadyFinished, learnerOutside, routes[0], (float)delta);
                 ticks++;
                 if (ticks < Observation.Repeat && score.End.Length == 0) return;
                 active = false;
@@ -114,7 +114,7 @@ public partial class TrainingEntry : Node3D
             if (course != null) { RemoveChild(course); course.Free(); }
             course = new Node3D();
             AddChild(course);
-            (geometry, verge) = TrainingCourse.Load(course, split, id);
+            geometry = TrainingCourse.Load(course, split, id);
             courseKey = split + "/" + id;
         }
         // Rotate the start gate along the same closed geometry for local starts.
@@ -135,7 +135,7 @@ public partial class TrainingEntry : Node3D
             int span = Math.Max(1, ordered.Length / 5);
             origin = ordered[(task == "pass_bend" ? ordered.Length - span : 0) + origin % span];
         }
-        track = origin == 0 ? geometry : new LoopTrack(geometry.Points.Skip(origin).Concat(geometry.Points.Take(origin)), geometry.Width);
+        track = geometry.WithStartAt(origin);
         laps = spec.GetProperty("laps").GetInt32();
         goal = spec.GetProperty("distance").GetSingle();
         if (goal <= 0) goal = laps * track.Length;
@@ -169,8 +169,7 @@ public partial class TrainingEntry : Node3D
             rng.Shuffle(slots);
             encoders[i] = new Observation(car, track, slots);
         }
-        var limits = cars[0].GetRacingLimits("Road");
-        limits = limits with { Braking = limits.Braking * ComputerDriver.MaxBrake };
+        var limits = cars[0].GetRacingLimits("Road", SpeedController.MaxBrake);
         float side = ComputerDriver.SideOffset(track, cars[0]);
         var center = new RacingLine(track, 0, limits);
         var left = new RacingLine(track, -side, limits);
@@ -178,14 +177,15 @@ public partial class TrainingEntry : Node3D
         for (int i = 0; i < n; i++)
         {
             var e = entries[i];
-            drivers[i] = new ComputerDriver(track, center, left, right, limits, e.GetProperty("lane").GetSingle())
+            drivers[i] = new ComputerDriver(track, center, left, right, limits, e.GetProperty("lane").GetSingle(), manualGears: false)
             {
                 ForwardOnly = true, Pace = e.GetProperty("pace").GetSingle(),
                 FollowingMargin = e.GetProperty("margin").GetSingle(), LaneRate = e.GetProperty("lane_rate").GetSingle()
             };
         }
-        rules = new RaceRules(track, cars.Select(c => c.Id), 8, laps, verge);
-        warmup = Observation.Hz / 2;
+        rules = new RaceRules(track, cars.Select(c => c.Id), laps, applyRacePenalties: n > 1);
+        // Hold the grid for the release game's three-second countdown before sampling tyre state.
+        warmup = 3 * Observation.Hz;
         ticks = 0;
         active = false;
         waitingForReset = false;
@@ -198,11 +198,19 @@ public partial class TrainingEntry : Node3D
             var car = cars[i];
             var position = ToNumerics(car.Body.GlobalPosition);
             var projection = track.Project(position, establish ? -1 : field[i].Track.Segment);
+            var contact = car.ReadContact();
+            if (contact == SurfaceContact.Air && Math.Abs(projection.Lateral) > track.Width / 2 + 2)
+                contact = SurfaceContact.Off;
+            bool hitWall = car.TouchesWall();
+            bool outside = contact is SurfaceContact.Pit or SurfaceContact.Off;
+            if (i == 0) learnerOutside = outside;
             if (establish) rules.EstablishPosition(car.Id, position, projection);
-            else rules.Observe(car.Id, position, projection, car.OutsideTrackLimits);
-            bool legal = !car.OutsideTrackLimits && !rules.Get(car.Id).MissedCheckpoint;
-            if (establish) routes[i] = new RouteProgress(projection.Along, car.Body.GlobalPosition, legal);
-            else routes[i].Advance(track, projection.Along, car.Body.GlobalPosition, legal, 1f / Observation.Hz);
+            else rules.Observe(car.Id, position, projection, 1f / Observation.Hz, contact, hitWall,
+                car.HalfSize.X * 2, car.Body.LinearVelocity.Length());
+            var progress = rules.Get(car.Id);
+            bool legal = !outside && !hitWall;
+            if (establish) routes[i] = new RouteProgress(progress.Distance, car.Body.GlobalPosition, legal);
+            else routes[i].Advance(progress.Distance, car.Body.GlobalPosition, legal, 1f / Observation.Hz);
             field[i] = TrafficCar.Observe(track, car, projection);
         }
     }
@@ -229,7 +237,8 @@ public partial class TrainingEntry : Node3D
         var p = rules.Get(cars[0].Id);
         Send(new { observations, reward = score.Parts.Sum(), terminated = score.End.Length > 0,
             info = new { physics_steps = reset ? 0 : ticks, end_reason = score.End, success = score.Success,
-                elapsed = rules.Elapsed, rank = rules.PositionOf(cars[0].Id), laps = p.Laps, valid_laps = score.ValidLaps,
+                elapsed = rules.Elapsed, rank = rules.PositionOf(cars[0].Id), laps = Math.Max(0, p.LapCount - 1), valid_laps = p.ValidLaps,
+                penalty_seconds = p.PenaltyTime, result_seconds = p.Finished ? p.ResultTime : (double?)null,
                 best_lap = double.IsFinite(p.BestLap) ? p.BestLap : (double?)null, contacts = score.Contacts,
                 major_contacts = score.MajorContacts, legal_metres = score.Metres, offtrack_seconds = score.Offtrack,
                 clean_pass = score.CleanPass, reward_parts = score.Parts,
@@ -252,6 +261,7 @@ public partial class TrainingEntry : Node3D
                 action = controls[i] == "policy" ? network : (action + network *
                     new Vector2(Observation.ResidualScale[0], Observation.ResidualScale[1])).Clamp(-Vector2.One, Vector2.One);
             }
+            if (i == 0 && rules.Get(cars[i].Id).Finished) action = Vector2.Zero;
             cars[i].ApplyInput(new DriverCommand(action.X, Math.Max(0, action.Y), Math.Max(0, -action.Y)));
             actions[i] = action;
         }

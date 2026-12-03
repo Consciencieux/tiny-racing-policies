@@ -11,15 +11,17 @@
 
 ## 准备环境
 
-需要 Git、uv、Python 3.12 或 3.13、Godot 4.7.2 .NET 和 .NET SDK 11.0.100。准备 Peak Racing 的本地源码，训练适配的游戏提交为 `9343eab7fc94c258d140c234f6b0503601547b8c`。在本仓库根目录执行下列命令，把最后一个参数换成游戏仓库路径。若 Godot 未加入 PATH，用环境变量 `GODOT_BIN` 指定 .NET 版编辑器的可执行文件。
+训练基于 Peak Racing **v0.1.0**（`766674bf53ca46adeb944fc57acec41b3004532e`）。需要 Git、uv、Python 3.12 或 3.13、Godot 4.7.2 .NET 和 .NET SDK 11.0.100。把游戏源码克隆到相邻目录，或在已有克隆中执行 `git fetch --tags`。若 Godot 未加入 PATH，用环境变量 `GODOT_BIN` 指定 .NET 版编辑器的可执行文件。
+
+在 NVIDIA 训练机上，Python 调用 PyTorch 完成行为克隆及 PPO 的网络计算，Godot 在 CPU 上运行每辆车的物理与赛道规则。Windows x64 的锁文件选择 PyTorch 官方 CUDA 13.0 构建，需要兼容的 NVIDIA 驱动。下列命令在训练仓库根目录运行，最后一行检查显卡、策略前向计算与模拟器采样。[PyTorch 安装说明](https://pytorch.org/get-started/locally/)
 
 ```sh
 uv sync --locked
 uv run python -m peak_racing prepare --peak-racing ../Peak-Racing
-uv run python -m peak_racing check
+uv run python -m peak_racing check --device cuda
 ```
 
-`prepare` 在 `.racing/world` 中构建训练用工程副本。训练场景直接调用游戏的车辆执行器、电脑车手和比赛规则。Python 通过本机 TCP 向每个独立 Godot 进程发送动作。可用 `prepare --output` 指定新的构建目录，并在训练或检查时用 `--project` 选择它。
+`prepare` 从本地 Git 对象库读取发布提交，在新目录 `.racing/world` 中构建训练用工程。游戏仓库可以停在开发分支。训练场景直接调用游戏的车辆执行器、电脑车手和比赛规则。Python 通过本机 TCP 向每个独立 Godot 进程发送动作。若已有其他版本的工程，可用 `prepare --output` 指定新目录，并在采集、训练或检查时用 `--project` 选择它。示范集须用本版本重新采集。
 
 `check` 在正式赛道和轻量赛道检查车辆步进、历史观测、残差动作、终止与截断。模型初始化、检查点读写与 ONNX 批量推理可单独检查。
 
@@ -49,7 +51,7 @@ uv run python -m peak_racing run-matrix --seeds 11 23 37
 uv run python -m peak_racing resume --run runs/main/m1_ppo/seed_11
 ```
 
-`pilot` 的 PPO 预算为 122 次更新，输出在 `runs/pilot`。`run-matrix` 串行执行正式组，跳过同配置的完整运行。每次验证的逐回合结果、训练指标和可恢复检查点保存在对应运行目录。重启从最近一次保存的完整更新和新的物理回合开始。默认在 CPU 上更新，Windows x64 的锁定环境从 PyTorch 官方 CUDA 13.0 索引安装；具备兼容驱动时可传入 `--device cuda`。[uv 的 PyTorch 安装说明](https://docs.astral.sh/uv/guides/integration/pytorch/)
+`pilot` 的 PPO 预算为 122 次更新，输出在 `runs/pilot`。`run-matrix` 串行执行正式组，跳过同配置的完整运行。每次验证的逐回合结果、训练指标和可恢复检查点保存在对应运行目录。重启从最近一次保存的完整更新和新的物理回合开始。训练默认使用 `--device auto`，优先选择 CUDA，未检测到 CUDA 时使用 CPU。传入 `--device cuda` 会在 CUDA 不可用时直接报错。可用 `--device cpu` 在本机检查或比较吞吐量。
 
 ## 固定与历史对手
 
@@ -77,4 +79,4 @@ uv run python -m peak_racing evaluate --model models/m2_seed11 --split test --ou
 
 ## 上游源码
 
-训练场景复用 [Peak Racing](https://github.com/Consciencieux/Peak-Racing/tree/9343eab7fc94c258d140c234f6b0503601547b8c) 的 GEVP 车辆与基于 Speed Dreams Simplix 的车手。构建副本保留游戏、插件与素材的许可证及署名。`simulator/expert.patch` 对游戏车手的修改沿用该源文件的许可，增加前进竞速模式、驾驶风格和专家状态读取。PPO 使用 [Stable-Baselines3](https://stable-baselines3.readthedocs.io/en/stable/modules/ppo.html)。
+训练场景复用发布版的 GEVP 车辆与基于 Speed Dreams Simplix 的车手。构建副本保留游戏、插件与素材的许可证及署名。`simulator/expert.patch` 为训练开放前进竞速模式、驾驶风格、专家状态、赛道起点与有效圈数。PPO 由 Stable-Baselines3 实现。[Peak Racing v0.1.0 源码](https://github.com/Consciencieux/Peak-Racing/tree/v0.1.0) · [Stable-Baselines3 PPO](https://stable-baselines3.readthedocs.io/en/stable/modules/ppo.html)

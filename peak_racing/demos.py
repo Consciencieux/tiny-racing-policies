@@ -4,6 +4,7 @@ from pathlib import Path
 import numpy as np
 
 from .env import RacingEnv
+from .prepare import REVISION
 from .scenarios import Sampler, dimension
 
 
@@ -37,13 +38,15 @@ def collect(cfg, project, output, target):
     holdout = set(rng.permutation(len(records))[:max(1, round(len(records) * 0.1))])
     for row in records:
         row["partition"] = "holdout" if row["episode_id"] in holdout else "train"
-    manifest = dict(expert="normal", steps=frames, episodes=records)
+    manifest = dict(game_revision=REVISION, expert="normal", steps=frames, episodes=records)
     (output / "manifest.json").write_text(json.dumps(manifest, indent=2))
 
 
 def load_dataset(path):
     path = Path(path)
     manifest = json.loads((path / "manifest.json").read_text())
+    if manifest.get("game_revision") != REVISION:
+        raise ValueError(f"Demonstrations in {path} belong to a different Peak Racing release")
     sets = {"train": [], "holdout": []}
     seen = set()
     for row in manifest["episodes"]:

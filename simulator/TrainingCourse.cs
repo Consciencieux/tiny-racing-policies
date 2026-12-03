@@ -8,7 +8,7 @@ namespace Racing.Game.Training;
 
 internal static class TrainingCourse
 {
-    public static (LoopTrack Track, float Verge) Load(Node parent, string split, string id)
+    public static LoopTrack Load(Node parent, string split, string id)
     {
         using var definitions = JsonDocument.Parse(Godot.FileAccess.GetFileAsString("res://training/courses.json"));
         var spec = definitions.RootElement.GetProperty(split).GetProperty(id);
@@ -17,7 +17,7 @@ internal static class TrainingCourse
             var circuit = CircuitDefinition.All.Single(c => c.Id == id);
             var node = GD.Load<PackedScene>(circuit.ScenePath).Instantiate<RaceCircuit>();
             parent.AddChild(node);
-            return (node.Track, node.CheckpointVergeWidth);
+            return node.Track;
         }
 
         float width = spec[0].GetSingle();
@@ -47,13 +47,14 @@ internal static class TrainingCourse
         var road = new ConcavePolygonShape3D { Data = vertices.ToArray(), BackfaceCollision = true };
         AddGround(parent, road, "Road", Vector3.Zero);
         AddGround(parent, new BoxShape3D { Size = new Vector3(3000, 1, 3000) }, "Grass", new Vector3(0, -0.56f, 0));
-        return (track, 3.25f);
+        return track;
     }
 
     private static void AddGround(Node parent, Shape3D shape, string surface, Vector3 position)
     {
         var body = new StaticBody3D { Position = position, CollisionLayer = 1, CollisionMask = 0 };
         body.AddToGroup(surface);
+        if (surface == "Road") body.AddToGroup("LegalSurface");
         body.AddChild(new CollisionShape3D { Shape = shape });
         parent.AddChild(body);
     }

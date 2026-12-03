@@ -1,6 +1,7 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 import torch
@@ -8,12 +9,23 @@ from stable_baselines3 import PPO
 
 from peak_racing.demos import load_dataset
 from peak_racing.env import RacingEnv
-from peak_racing.models import copy_actor, export_actor, new_ppo, verify_export
+from peak_racing.models import copy_actor, export_actor, new_ppo, training_device, verify_export
+from peak_racing.prepare import REVISION
 from peak_racing.scenarios import COURSES, METHODS, Sampler, config, evaluation_cases
 from peak_racing.train import checkpoint, restore_rng
 
 
 class TrainingContracts(unittest.TestCase):
+    def test_device_selection(self):
+        with patch("torch.cuda.is_available", return_value=False):
+            self.assertEqual(training_device("auto"), "cpu")
+            with self.assertRaisesRegex(ValueError, "CUDA is unavailable"):
+                training_device("cuda")
+        with patch("torch.cuda.is_available", return_value=True):
+            self.assertEqual(training_device("auto"), "cuda")
+            self.assertEqual(training_device("cuda"), "cuda")
+            self.assertEqual(training_device("cpu"), "cpu")
+
     def test_budget_and_splits(self):
         cfg = config()
         self.assertEqual(cfg["updates"][-1] * cfg["rollout"], 6_000_640)
@@ -78,11 +90,11 @@ class TrainingContracts(unittest.TestCase):
                          executed_action=np.zeros((3, 2), np.float32))
                 records.append(dict(episode_id=i, file=name, scenario={"split": "train"}, steps=3, partition=partition))
             manifest = path / "manifest.json"
-            manifest.write_text(json.dumps({"episodes": records}))
+            manifest.write_text(json.dumps({"game_revision": REVISION, "episodes": records}))
             sets = load_dataset(path)
             self.assertTrue((sets["train"][0] == 0).all() and (sets["holdout"][0] == 1).all())
             records[-1]["episode_id"] = 0
-            manifest.write_text(json.dumps({"episodes": records}))
+            manifest.write_text(json.dumps({"game_revision": REVISION, "episodes": records}))
             with self.assertRaises(ValueError):
                 load_dataset(path)
 

@@ -2,6 +2,7 @@ using Godot;
 using Racing.Core.Racing;
 using Racing.Core.Tracks;
 using Racing.Game.Racing;
+using Racing.Game.Tracks;
 using Racing.Game.Vehicles;
 
 namespace Racing.Game.Training;
@@ -26,7 +27,6 @@ internal sealed class EpisodeScore
     public float Offtrack { get; private set; }
     public int Contacts { get; private set; }
     public int MajorContacts { get; private set; }
-    public int ValidLaps { get; private set; }
     public bool CleanPass { get; private set; }
     public bool Skill => task is "pass_straight" or "pass_bend" or "follow" or "side_by_side" or "obstacle" or "recovery";
 
@@ -65,8 +65,7 @@ internal sealed class EpisodeScore
                 Parts[3] -= 0.25f;
                 span = (now, now, 0);
             }
-            else if (now - span.First >= 0.2 && GodotObject.InstanceFromId(id) is StaticBody3D wall
-                     && !wall.IsInGroup("Road") && !wall.IsInGroup("Grass") && !wall.IsInGroup("Dirt"))
+            else if (now - span.First >= 0.2 && GodotObject.InstanceFromId(id) is StaticBody3D wall && wall.IsInGroup("Wall"))
                 Parts[3] -= 0.5f * dt;
             float peak = Math.Max(span.Peak, Math.Min(impulse / 3, 1));
             Parts[3] -= 2 * (peak - span.Peak);
@@ -77,12 +76,17 @@ internal sealed class EpisodeScore
             contacts.Remove(id);
     }
 
-    public void Tick(LoopTrack track, RaceRules rules, TrafficCar[] field, bool validBefore,
-        int lapsBefore, RouteProgress route, float dt)
+    public void Tick(LoopTrack track, RaceRules rules, TrafficCar[] field, int validBefore,
+        bool alreadyFinished, bool outside, RouteProgress route, float dt)
     {
         var p = rules.Get(car.Id);
+        if (alreadyFinished)
+        {
+            Parts[4] = 0;
+            SettleRace(rules, p);
+            return;
+        }
         var own = field[0];
-        bool outside = car.OutsideTrackLimits;
         float unwrapped = route.Travel;
         bool segmentLegal = route.StayedLegal;
         Parts[0] += route.Fresh / 100;
@@ -93,10 +97,11 @@ internal sealed class EpisodeScore
         Parts[1] -= 0.01f * dt;
         if (outside) Parts[2] -= 0.25f * dt;
         ContactCosts(rules.Elapsed, dt);
-        if (p.Laps > lapsBefore && validBefore && !outside)
+        if (!Skill) Parts[5] += 2 * (p.ValidLaps - validBefore);
+        if (p.Finished && !Skill)
         {
-            ValidLaps++;
-            if (!Skill) Parts[5] += 2;
+            SettleRace(rules, p);
+            return;
         }
         if (participants > 1 && task is "pass_straight" or "pass_bend" or "obstacle")
         {
@@ -107,7 +112,8 @@ internal sealed class EpisodeScore
 
         overturned = car.Body.GlobalBasis.Y.Y < 0.2f ? overturned + dt : 0;
         float maxOffset = Math.Max(2 * track.Width, 30);
-        beyond = own.Track.DistanceSquared > maxOffset * maxOffset ? beyond + dt : 0;
+        var center = TrackCoordinates.ToGodot(track.PointAt(own.Track.Along));
+        beyond = car.Body.GlobalPosition.DistanceSquaredTo(center) > maxOffset * maxOffset ? beyond + dt : 0;
         motion.Enqueue((rules.Elapsed, unwrapped));
         while (motion.Count > 1 && rules.Elapsed - motion.Peek().Time > 8 + dt) motion.Dequeue();
         if (overturned >= 1) End = "rollover";
@@ -127,13 +133,16 @@ internal sealed class EpisodeScore
             End = success ? "complete" : "failed_skill";
             if (success) Parts[5] += 2;
         }
-        else if (p.Finished)
-        {
-            End = ValidLaps == p.Laps ? "complete" : "invalid_finish";
-            if (Success && participants > 1)
-                Parts[5] += 2f * (participants - rules.PositionOf(car.Id)) / (participants - 1);
-        }
         else if (rules.Elapsed >= limit) End = "deadline";
         if (End.Length > 0 && !Success) Parts[6] = -8;
+    }
+
+    private void SettleRace(RaceRules rules, RacerProgress progress)
+    {
+        if (!rules.CanFinalize(car.Id)) return;
+        End = progress.ValidLaps == progress.LapCount - 1 ? "complete" : "invalid_finish";
+        if (!Success) Parts[6] = -8;
+        else if (participants > 1)
+            Parts[5] += 2f * (participants - rules.PositionOf(car.Id)) / (participants - 1);
     }
 }

@@ -27,7 +27,7 @@ internal sealed class Observation
     private readonly int[] slots;
     private readonly Queue<float[]> history = new();
     private readonly int historyLength = Spec.GetProperty("history").GetInt32();
-    private readonly float halfWidth, redline, topGear;
+    private readonly float halfWidth, redline, topGear, mechanicalAngle;
     private Vector3 previousVelocity;
 
     public Observation(VehicleHandle car, LoopTrack track, int[] slots)
@@ -35,6 +35,7 @@ internal sealed class Observation
         this.car = car;
         this.slots = slots;
         halfWidth = track.Width / 2;
+        mechanicalAngle = car.Body.Get("max_steering_angle").AsSingle();
         redline = car.Body.Get("max_rpm").AsSingle();
         topGear = car.Body.Get("gear_ratios").AsGodotArray().Count;
         wheels = new[] { "WheelFrontLeft", "WheelFrontRight", "WheelRearLeft", "WheelRearRight" }
@@ -52,7 +53,7 @@ internal sealed class Observation
             var s = scales[i];
             values[i] = s.ValueKind == JsonValueKind.Number ? value / s.GetSingle() : s.GetString() switch
             {
-                "max_angle" => value / car.MaxSteeringAngle, "half_width" => value / halfWidth,
+                "max_angle" => value / mechanicalAngle, "half_width" => value / halfWidth,
                 "redline" => value / redline, "top_gear" => value / topGear,
                 "tanh_error_100" => MathF.Tanh(value / 100), _ => throw new InvalidDataException(s.ToString())
             };

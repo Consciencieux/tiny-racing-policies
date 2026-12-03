@@ -15,15 +15,17 @@ def parser():
     build.add_argument("--output", type=Path, default=DEFAULT_PROJECT)
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--config", type=Path, default=ROOT / "experiment.toml")
-    common.add_argument("--project", type=Path, default=DEFAULT_PROJECT, help="prepared directory containing game/")
-    sub.add_parser("check", parents=[common], help="exercise real cars without optimization")
+    common.add_argument("--project", type=Path, help="prepared directory containing game/")
+    device = argparse.ArgumentParser(add_help=False)
+    device.add_argument("--device", choices=["auto", "cpu", "cuda"], default="auto",
+                        help="auto uses CUDA when available, otherwise CPU")
+    sub.add_parser("check", parents=[common, device], help="exercise the policy device and real cars without optimization")
     demos = sub.add_parser("demos", parents=[common])
     demos.add_argument("--output", type=Path, default=ROOT / "data/demos")
     demos.add_argument("--steps", type=int)
-    train = argparse.ArgumentParser(parents=[common], add_help=False)
+    train = argparse.ArgumentParser(parents=[common, device], add_help=False)
     train.add_argument("--data", type=Path, default=ROOT / "data/demos")
     train.add_argument("--runs", type=Path)
-    train.add_argument("--device", choices=["cpu", "cuda"], default="cpu")
     for name in ("train", "pilot"):
         p = sub.add_parser(name, parents=[train])
         p.add_argument("--method", choices=METHODS, required=name == "train")
@@ -31,9 +33,8 @@ def parser():
     matrix = sub.add_parser("run-matrix", parents=[train])
     matrix.add_argument("--seeds", type=int, nargs="+", default=[11, 23, 37])
     for name in ("resume", "branch"):
-        p = sub.add_parser(name)
+        p = sub.add_parser(name, parents=[device])
         p.add_argument("--run", type=Path, required=True)
-        p.add_argument("--device", choices=["cpu", "cuda"], default="cpu")
         if name == "branch":
             p.add_argument("--opponents", choices=["fixed", "history"], required=True)
     ev = sub.add_parser("evaluate", parents=[common])
@@ -60,15 +61,20 @@ def main():
         prepare(args.peak_racing, args.output)
         return
     from .scenarios import config
-    cfg = config(args.config) if hasattr(args, "config") else None
+    project: Path = getattr(args, "project", None) or DEFAULT_PROJECT
+    if hasattr(args, "device"):
+        from .models import training_device
+        args.device = training_device(args.device)
     if args.command == "check":
         from .check import check
-        check(cfg, args.project)
+        check(config(args.config), project, args.device)
     elif args.command == "demos":
         from .demos import collect
-        collect(cfg, args.project, args.output, cfg["demo_steps"] if args.steps is None else args.steps)
+        cfg = config(args.config)
+        collect(cfg, project, args.output, cfg["demo_steps"] if args.steps is None else args.steps)
     elif args.command in ("train", "pilot", "run-matrix"):
         from .train import initialize, execute, read_run
+        cfg = config(args.config)
         pilot = args.command == "pilot"
         runs = args.runs or ROOT / "runs" / ("pilot" if pilot else "main")
         seeds = args.seeds if args.command == "run-matrix" else [args.seed]
@@ -78,14 +84,14 @@ def main():
                 run = runs / method / f"seed_{seed}"
                 if args.command == "run-matrix" and (run / "complete.json").exists():
                     spec = read_run(run)
-                    if (spec["cfg"] != cfg or spec["project"] != str(args.project.resolve())
+                    if (spec["cfg"] != cfg or spec["project"] != str(project.resolve())
                             or spec["data"] != str(args.data.resolve()) or spec["pilot"]):
                         raise ValueError(f"Completed run used different settings: {run}")
                     if "dataset_id" in spec:
                         from .train import check_data
                         check_data(spec)
                     continue
-                initialize(run, cfg, args.project, method, seed, args.data, pilot=pilot)
+                initialize(run, cfg, project, method, seed, args.data, pilot=pilot)
                 execute(run, args.device)
     elif args.command == "resume":
         from .train import execute
@@ -111,27 +117,31 @@ def main():
         model = PPO.load(args.run / "checkpoints" / f"{args.checkpoint}.zip", device="cpu")
         capability = {}
         if args.checkpoint == "selected":
-            report = args.run / "evaluation" / f"validation_{model.selected_at:05d}.json"
+            selected_at = getattr(model, "selected_at")
+            report = args.run / "evaluation" / f"validation_{selected_at:05d}.json"
             capability = json.loads(report.read_text())["results"]
         export_actor(model.policy, spec["method"], args.output, capability)
     elif args.command == "evaluate":
         from .evaluate import evaluate, write_evaluation
         predict, control = None, "expert"
-        if args.model:
-            from .models import FrozenActor
-            predict = FrozenActor(args.model)
-            control = predict.control
-        elif args.run:
+        if args.run:
             from stable_baselines3 import PPO
             from .train import read_run
             spec = read_run(args.run)
             cfg = spec["cfg"]
+            project = args.project or Path(spec["project"])
             control = "residual" if spec["method"] == "m3_residual_ppo" else "policy"
             model = PPO.load(args.run / "checkpoints/selected.zip", device="cpu")
             predict = lambda x: model.predict(x, deterministic=True)[0]
+        else:
+            cfg = config(args.config)
+            if args.model:
+                from .models import FrozenActor
+                predict = FrozenActor(args.model)
+                control = predict.control
         count = args.episodes if args.episodes is not None else (800 if args.split == "test" else cfg["validation_episodes"])
-        rows = evaluate(cfg, args.project, control, predict, args.split, count)
-        baseline = evaluate(cfg, args.project, "expert", None, args.split, count) if args.paired_t0 else None
+        rows = evaluate(cfg, project, control, predict, args.split, count)
+        baseline = evaluate(cfg, project, "expert", None, args.split, count) if args.paired_t0 else None
         write_evaluation(args.output, rows, baseline)
 
 

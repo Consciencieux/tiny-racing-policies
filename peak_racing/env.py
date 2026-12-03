@@ -10,12 +10,13 @@ import gymnasium as gym
 import numpy as np
 from gymnasium import spaces
 
-from .prepare import DEFAULT_PROJECT, godot_binary
+from .prepare import DEFAULT_PROJECT, godot_binary, read_simulation
 from .scenarios import CONTRACT, dimension, draw_scenario
 
 
 class WorldProcess:
     def __init__(self, project=DEFAULT_PROJECT):
+        read_simulation(project)
         game = Path(project).resolve() / "game"
         if not (game / "training/TrainingEntry.tscn").exists():
             raise FileNotFoundError(f"Missing training scene under {game}. Run prepare first.")

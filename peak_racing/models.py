@@ -8,8 +8,16 @@ import torch
 from torch import nn
 from stable_baselines3 import PPO
 
-from .prepare import SIM
+from .prepare import REVISION, SIM
 from .scenarios import CONTRACT, dimension
+
+
+def training_device(requested):
+    if requested == "auto":
+        return "cuda" if torch.cuda.is_available() else "cpu"
+    if requested == "cuda" and not torch.cuda.is_available():
+        raise ValueError("CUDA is unavailable. Check the NVIDIA driver and the CUDA build of PyTorch.")
+    return requested
 
 
 def policy_kwargs():
@@ -45,6 +53,8 @@ class FrozenActor:
         import onnxruntime as ort
         self.path = str(Path(path).resolve())
         metadata = json.loads((path / "model.json").read_text())
+        if metadata.get("game_revision") != REVISION:
+            raise ValueError(f"Model {path} belongs to a different Peak Racing release")
         self.control = metadata["control"]
         if json.loads((path / "observation.json").read_text()) != CONTRACT:
             raise ValueError(f"Observation contract differs in {path}")
@@ -79,7 +89,7 @@ def export_actor(policy, method, destination, capability=None):
                               output_names=["action"], dynamic_shapes=({0: torch.export.Dim("batch")},),
                               opset_version=18, dynamo=True, external_data=False, verbose=False)
             reference = actor(x).numpy()
-        metadata = dict(method=method, control="residual" if residual else "policy", input_dim=size, action_dim=2,
+        metadata = dict(game_revision=REVISION, method=method, control="residual" if residual else "policy", input_dim=size, action_dim=2,
                         decision_hz=CONTRACT["physics_hz"] / CONTRACT["action_repeat"],
                         residual_scale=CONTRACT["residual_scale"] if residual else None,
                         base_driver="Peak Racing ComputerDriver / normal / forward only" if residual else None)

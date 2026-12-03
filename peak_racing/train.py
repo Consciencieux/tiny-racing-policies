@@ -21,12 +21,16 @@ from stable_baselines3.common.vec_env import DummyVecEnv, SubprocVecEnv
 from .demos import load_dataset
 from .env import RacingEnv
 from .evaluate import evaluate, selection_score, write_evaluation
+from .prepare import REVISION, read_simulation
 from .models import copy_actor, export_actor, new_ppo
 from .scenarios import Sampler
 
 
 def read_run(path):
-    return json.loads((Path(path) / "experiment.json").read_text())
+    path = Path(path)
+    if json.loads((path / "environment.json").read_text())["simulation"]["revision"] != REVISION:
+        raise ValueError(f"Run {path} belongs to a different Peak Racing release")
+    return json.loads((path / "experiment.json").read_text())
 
 
 def save_json(path, data):
@@ -40,14 +44,12 @@ def initialize(path, cfg, project, method, seed, data, pilot=False, branch=None,
                 pilot=pilot, branch=branch, parent=str(parent.resolve()) if parent else None)
     if method in ("m0_bc", "m2_bc_ppo"):
         spec["dataset_id"] = hashlib.sha256((Path(data) / "manifest.json").read_bytes()).hexdigest()
-    simulator = Path(project) / "simulation.json"
-    if not simulator.exists():
-        raise FileNotFoundError(f"Run prepare before training: {simulator}")
+    simulator = read_simulation(project)
     path.mkdir(parents=True, exist_ok=False)
     (path / "checkpoints").mkdir()
     save_json(path / "experiment.json", spec)
     save_json(path / "environment.json", dict(python=platform.python_version(), platform=platform.platform(),
-              simulation=json.loads(simulator.read_text()),
+              simulation=simulator,
               dependencies={name: version(name) for name in ("torch", "stable-baselines3", "gymnasium", "numpy")}))
     return spec
 
@@ -299,12 +301,15 @@ def execute(run, device, resume=False):
     from filelock import FileLock
     run = Path(run)
     spec = read_run(run)
-    if device == "cuda" and not torch.cuda.is_available():
-        raise ValueError("CUDA is unavailable in this PyTorch installation")
     torch.set_num_threads(1)
     with FileLock(str(run / ".training.lock"), timeout=0):
         if (run / "complete.json").exists():
             raise FileExistsError(f"Already completed: {run}")
+        environment = run / "environment.json"
+        metadata = json.loads(environment.read_text())
+        metadata["last_device"] = dict(type=device, name=torch.cuda.get_device_name() if device == "cuda" else "CPU",
+                                       cuda_runtime=torch.version.cuda if device == "cuda" else None)
+        save_json(environment, metadata)
         resume = resume and (run / "checkpoints/latest.zip").exists()
         if spec["method"] == "m0_bc":
             train_bc(run, spec, device, resume)
