@@ -6,6 +6,7 @@ from unittest.mock import patch
 import numpy as np
 import torch
 from stable_baselines3 import PPO
+from torch import nn
 
 from peak_racing.demos import load_dataset
 from peak_racing.env import RacingEnv
@@ -48,20 +49,31 @@ class TrainingContracts(unittest.TestCase):
         with tempfile.TemporaryDirectory() as work:
             run = Path(work)
             (run / "checkpoints").mkdir()
+            source = None
             for method in METHODS:
                 residual = method == "m3_residual_ppo"
                 env = RacingEnv(cfg, run, "residual" if residual else "policy")
                 model = new_ppo(env, cfg, 23, "cpu", method)
-                x = np.ones((3, *env.observation_space.shape), dtype=np.float32)
+                shape = env.observation_space.shape
+                self.assertIsNotNone(shape)
+                assert shape is not None
+                x = np.ones((3, *shape), dtype=np.float32)
                 before = model.predict(x, deterministic=True)[0]
                 if method == "m0_bc":
                     source = model.policy
                 if method == "m2_bc_ppo":
+                    self.assertIsNotNone(source)
+                    assert source is not None
+                    action_net, value_net, log_std = source.action_net, source.value_net, source.log_std
+                    if (not isinstance(action_net, nn.Linear) or action_net.bias is None
+                            or not isinstance(value_net, nn.Linear) or value_net.bias is None
+                            or not isinstance(log_std, torch.Tensor)):
+                        raise AssertionError("M0 policy heads have an unexpected layout")
                     # Distinguish the teacher's actor, critic and variance without an optimizer step.
                     with torch.no_grad():
-                        source.action_net.bias.fill_(0.4)
-                        source.value_net.bias.fill_(3)
-                        source.log_std.fill_(-1.5)
+                        action_net.bias.fill_(0.4)
+                        value_net.bias.fill_(3)
+                        log_std.fill_(-1.5)
                     critic = model.policy.value_net.bias.detach().clone()
                     copy_actor(source, model.policy)
                     self.assertTrue(torch.equal(model.policy.value_net.bias, critic))

@@ -102,16 +102,7 @@ if (-not $Pilot -and (Test-Path -LiteralPath $Latest)) {
 Write-Host "开始训练：$RunName"
 Write-Host "日志：$Log"
 Write-Host "运行目录：$RunDir"
-
-$writer = [System.IO.StreamWriter]::new($Log, $false, [System.Text.UTF8Encoding]::new($false))
-$writer.AutoFlush = $true
-try {
-    & uv @TrainArgs 2>&1 | ForEach-Object {
-        $line = $_.ToString()
-        $writer.WriteLine($line)
-        Write-Output $line
-    }
-} finally {
-    $writer.Dispose()
-}
+$env:PEAK_RACING_LOG = $Log
+[System.IO.File]::WriteAllText($Log, "开始训练：$RunName`r`n运行目录：$RunDir`r`n", [System.Text.UTF8Encoding]::new($false))
+& uv @TrainArgs
 exit $LASTEXITCODE

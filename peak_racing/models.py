@@ -1,4 +1,5 @@
 import json
+import math
 from pathlib import Path
 import shutil
 import tempfile
@@ -28,8 +29,11 @@ def new_ppo(env, cfg, seed, device, method):
     model = PPO("MlpPolicy", env, seed=seed, device=device, n_steps=cfg["rollout"] // cfg["envs"],
                 learning_rate=cfg["lr_start"], policy_kwargs=policy_kwargs(), **cfg["ppo"])
     if method == "m3_residual_ppo":
-        nn.init.zeros_(model.policy.action_net.weight)
-        nn.init.zeros_(model.policy.action_net.bias)
+        layer = model.policy.action_net
+        if not isinstance(layer, nn.Linear) or layer.bias is None:
+            raise TypeError("M3 residual action head must be a linear layer with bias")
+        nn.init.zeros_(layer.weight)
+        nn.init.zeros_(layer.bias)
     return model
 
 
@@ -64,8 +68,14 @@ class FrozenActor:
 
     def __call__(self, observations):
         x = np.asarray(observations, dtype=np.float32)
-        out, = self.session.run(["action"], {"observation": x})
-        if out.shape != (len(x), 2) or not np.isfinite(out).all() or np.abs(out).max() > 1:
+        raw, = self.session.run(["action"], {"observation": x})
+        if not isinstance(raw, np.ndarray):
+            raise ValueError(f"Invalid action from {self.path}")
+        out = np.asarray(raw, dtype=np.float32)
+        if out.shape != (len(x), 2):
+            raise ValueError(f"Invalid action from {self.path}")
+        low, high = float(out.min()), float(out.max())
+        if not math.isfinite(low) or not math.isfinite(high) or max(abs(low), abs(high)) > 1:
             raise ValueError(f"Invalid action from {self.path}")
         return out
 
@@ -85,7 +95,7 @@ def export_actor(policy, method, destination, capability=None):
         examples = np.random.default_rng(726).uniform(-2, 2, (8, size)).astype(np.float32)
         x = torch.from_numpy(examples)
         with torch.no_grad():
-            torch.onnx.export(actor, x[:2], str(package / "policy.onnx"), input_names=["observation"],
+            torch.onnx.export(actor, (x[:2],), str(package / "policy.onnx"), input_names=["observation"],
                               output_names=["action"], dynamic_shapes=({0: torch.export.Dim("batch")},),
                               opset_version=18, dynamo=True, external_data=False, verbose=False)
             reference = actor(x).numpy()

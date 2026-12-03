@@ -1,6 +1,7 @@
 import json
 from pathlib import Path
 import tomllib
+from typing import TypedDict
 
 import numpy as np
 
@@ -40,7 +41,32 @@ def dimension(residual):
             + (len(groups["expert"]) if residual else 0))
 
 
-def draw_scenario(cfg, group, seed, split, control, *, paired_slot=0, track=None, task=None):
+class GridSlot(TypedDict):
+    along: float
+    lane: float
+    yaw: float
+    pace: float
+    margin: float
+    lane_rate: float
+    control: str
+
+
+class Scenario(TypedDict):
+    track: str
+    split: str
+    seed: int
+    task: str
+    grid: list[GridSlot]
+    laps: int
+    origin: float
+    distance: float
+    seconds: float
+    start: str
+    surface: str
+    pass_opportunity: bool
+
+
+def draw_scenario(cfg, group, seed, split, control, *, paired_slot=0, track=None, task=None) -> Scenario:
     rng = np.random.default_rng(seed)
     track = track or str(rng.choice(list(COURSES[split])))
     task = task or str(rng.choice(TASKS[group]))
@@ -54,7 +80,7 @@ def draw_scenario(cfg, group, seed, split, control, *, paired_slot=0, track=None
             rng.shuffle(positions)
         elif paired_slot and count > 1:
             positions[0], positions[1] = positions[1], positions[0]
-    grid = []
+    grid: list[GridSlot] = []
     for i, (along, lane) in enumerate(positions):
         style = "normal" if i == 0 else str(rng.choice(list(cfg["styles"])))
         pace, margin, lane_rate = cfg["styles"][style]
@@ -64,14 +90,21 @@ def draw_scenario(cfg, group, seed, split, control, *, paired_slot=0, track=None
         if task == "recovery":
             lane = float(rng.choice([-1, 1]) * rng.uniform(1, 2.5))
             yaw = float(rng.uniform(-0.16, 0.16))
-        grid.append(dict(along=along, lane=lane, yaw=yaw, pace=pace, margin=margin,
-                         lane_rate=lane_rate, control=control if i == 0 else
-                         "parked" if task == "obstacle" else "expert"))
+        slot: GridSlot = {
+            "along": float(along), "lane": float(lane), "yaw": float(yaw), "pace": float(pace),
+            "margin": float(margin), "lane_rate": float(lane_rate),
+            "control": str(control) if i == 0 else ("parked" if task == "obstacle" else "expert"),
+        }
+        grid.append(slot)
     local = task in ("pass_straight", "pass_bend", "follow", "side_by_side", "recovery", "obstacle")
-    return dict(track=track, split=split, seed=int(seed), task=task, grid=grid, laps=1,
-                origin=float(rng.random()) if local or split == "train" else 0.,
-                distance=180. if local else 0., seconds=60. if local else 0.,
-                start="stationary", surface="dry", pass_opportunity=task in ("pass_straight", "pass_bend", "obstacle"))
+    scenario: Scenario = {
+        "track": str(track), "split": str(split), "seed": int(seed), "task": str(task), "grid": grid, "laps": 1,
+        "origin": float(rng.random()) if local or split == "train" else 0.,
+        "distance": 180. if local else 0., "seconds": 60. if local else 0.,
+        "start": "stationary", "surface": "dry",
+        "pass_opportunity": bool(task in ("pass_straight", "pass_bend", "obstacle")),
+    }
+    return scenario
 
 
 class Sampler:

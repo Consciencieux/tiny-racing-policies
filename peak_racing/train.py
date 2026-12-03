@@ -2,7 +2,9 @@ import csv
 import hashlib
 import json
 import os
+import sys
 from pathlib import Path
+from typing import cast
 import pickle
 import platform
 import random
@@ -24,6 +26,21 @@ from .evaluate import evaluate, selection_score, write_evaluation
 from .prepare import REVISION, read_simulation
 from .models import copy_actor, export_actor, new_ppo
 from .scenarios import Sampler
+
+
+class TrainedPPO(PPO):
+    """PPO plus the run state stored in each checkpoint."""
+
+    epoch: int
+    bad_epochs: int
+    best_score: list | None
+    selected_at: int
+    saved_rng: bytes
+    worker_states: list
+    pool: list
+    anchors: list
+    results: dict
+    losses: dict
 
 
 def read_run(path):
@@ -54,14 +71,14 @@ def initialize(path, cfg, project, method, seed, data, pilot=False, branch=None,
     return spec
 
 
-def mark_rng(model):
+def mark_rng(model: TrainedPPO):
     states = (random.getstate(), np.random.get_state(), torch.get_rng_state(),
               torch.cuda.get_rng_state_all() if model.device.type == "cuda" else [])
     model.saved_rng = pickle.dumps(states)
 
 
-def restore_rng(model):
-    py, np_state, cpu, cuda = pickle.loads(model.saved_rng)
+def restore_rng(model: PPO):
+    py, np_state, cpu, cuda = pickle.loads(getattr(model, "saved_rng"))
     random.setstate(py)
     np.random.set_state(np_state)
     torch.set_rng_state(cpu)
@@ -77,6 +94,47 @@ def checkpoint(model, run, name):
     os.replace(tmp, dest)
 
 
+_progress_width = 0
+
+
+def _display_width(text):
+    return sum(2 if ord(char) > 127 else 1 for char in text)
+
+
+def _bar(ratio, width=28):
+    filled = int(round(min(1.0, max(0.0, ratio)) * width))
+    if filled <= 0:
+        return "-" * width
+    if filled >= width:
+        return "#" * width
+    return "#" * (filled - 1) + ">" + "-" * (width - filled)
+
+
+def show_progress(current, total, detail):
+    """Refresh one console line. A pipe still receives a full line per change."""
+    global _progress_width
+    ratio = 0 if total <= 0 else min(1.0, current / total)
+    line = f"{current}/{total} [{_bar(ratio)}] {ratio * 100:5.1f}%  {detail}"
+    stream = sys.stdout
+    if stream.isatty():
+        width = _display_width(line)
+        print("\r" + line + " " * max(0, _progress_width - width), end="", flush=True)
+        _progress_width = width
+    else:
+        print(line, flush=True)
+    path = os.environ.get("PEAK_RACING_LOG")
+    if path:
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write(line + "\n")
+
+
+def end_progress():
+    global _progress_width
+    if _progress_width and sys.stdout.isatty():
+        print(flush=True)
+    _progress_width = 0
+
+
 def metrics(run, row):
     with (run / "metrics.csv").open("a", newline="") as file:
         writer = csv.DictWriter(file, list(row))
@@ -89,16 +147,21 @@ def rewind_metrics(run, key, limit):
     path = run / "metrics.csv"
     if not path.exists():
         return
-    temp = path.with_suffix(".tmp")
-    with path.open(newline="") as old, temp.open("w", newline="") as new:
+    with path.open(newline="") as old:
         reader = csv.DictReader(old)
-        writer = csv.DictWriter(new, reader.fieldnames)
+        fields = list(reader.fieldnames or [])
+        rows = [row for row in reader if int(row[key]) <= limit]
+    if not fields:
+        return
+    temp = path.with_suffix(".tmp")
+    with temp.open("w", newline="") as new:
+        writer = csv.DictWriter(new, fields)
         writer.writeheader()
-        writer.writerows(row for row in reader if int(row[key]) <= limit)
+        writer.writerows(rows)
     os.replace(temp, path)
 
 
-def assess(run, spec, model, update):
+def assess(run, spec, model: TrainedPPO, update):
     cfg, project = spec["cfg"], spec["project"]
     control = "residual" if spec["method"] == "m3_residual_ppo" else "policy"
     rows = evaluate(cfg, project, control, lambda x: model.predict(x, deterministic=True)[0],
@@ -128,11 +191,11 @@ def train_bc(run, spec, device, resume):
     vx, vy = [torch.from_numpy(a) for a in data["holdout"]]
     with RacingEnv(cfg, spec["project"]) as env:
         if resume:
-            model = PPO.load(run / "checkpoints/latest.zip", env=env, device=device)
+            model = cast(TrainedPPO, PPO.load(run / "checkpoints/latest.zip", env=env, device=device))
             restore_rng(model)
             rewind_metrics(run, "epoch", model.epoch)
         else:
-            model = new_ppo(env, cfg, spec["seed"], device, spec["method"])
+            model = cast(TrainedPPO, new_ppo(env, cfg, spec["seed"], device, spec["method"]))
             model.epoch, model.bad_epochs, model.best_score = 0, 0, None
             for group in model.policy.optimizer.param_groups:
                 group["lr"] = cfg["bc_lr"]
@@ -156,11 +219,15 @@ def train_bc(run, spec, device, resume):
                 squared = sum(float((model.policy._predict(bx.to(device), deterministic=True).clamp(-1, 1)
                                      - by.to(device)).square().sum())
                               for bx, by in zip(vx.split(cfg["bc_batch"]), vy.split(cfg["bc_batch"]), strict=True))
+            show_progress(model.epoch, cfg["bc_epochs"], "验证")
             improved = assess(run, spec, model, model.epoch)
             model.bad_epochs = 0 if improved else model.bad_epochs + 1
             checkpoint(model, run, "latest")
+            elapsed = time.monotonic() - start
             metrics(run, dict(epoch=model.epoch, frames=len(x), loss=total_loss / len(x),
-                              holdout_mse=squared / vy.numel(), seconds=time.monotonic() - start))
+                              holdout_mse=squared / vy.numel(), seconds=elapsed))
+            show_progress(model.epoch, cfg["bc_epochs"], f"损失 {total_loss / len(x):.4f}  {elapsed:.1f}秒")
+        end_progress()
         checkpoint(model, run, "final")
         save_json(run / "complete.json", dict(epochs=model.epoch, selected=model.selected_at))
 
@@ -221,14 +288,15 @@ def train_ppo(run, spec, device, resume):
     length = cfg["branch_updates"] if spec["branch"] else ends[-1]
     parent = Path(spec["parent"]) if spec["parent"] else None
     source = run / "checkpoints/latest.zip" if resume else (parent / "checkpoints/final.zip" if parent else None)
-    model = PPO.load(source, device=device) if source else None
-    env = make_vector(spec, model.worker_states if resume else None)
+    model = cast(TrainedPPO, PPO.load(source, device=device)) if source else None
+    print(f"启动 {cfg['envs']} 个环境", flush=True)
+    env = make_vector(spec, model.worker_states if model is not None and resume else None)
     try:
         if model:
             model.set_env(env)
             restore_rng(model)
         else:
-            model = new_ppo(env, cfg, spec["seed"], device, method)
+            model = cast(TrainedPPO, new_ppo(env, cfg, spec["seed"], device, method))
             if method == "m2_bc_ppo":
                 bc = run.parent.parent / "m0_bc" / run.name
                 if not (bc / "complete.json").is_file() or read_run(bc)["dataset_id"] != spec["dataset_id"]:
@@ -239,6 +307,8 @@ def train_ppo(run, spec, device, resume):
             model.pool, model.anchors = [], []
             model.results, model.losses = {}, {}
             if spec["branch"] == "history":
+                if parent is None:
+                    raise ValueError("A history branch requires its parent run")
                 for step in ends:
                     anchor = PPO.load(parent / "checkpoints" / f"update_{step}.zip", device="cpu")
                     model.anchors.append(history_snapshot(anchor, method, run / "opponents" / f"anchor_{step}"))
@@ -259,11 +329,13 @@ def train_ppo(run, spec, device, resume):
 
         if model.pool:
             set_pool()
+        goal = offset + length
         for current in range(update + 1, offset + length + 1):
             fraction = (current - offset - 1) / max(length - 1, 1)
             first, last = (cfg["lr_end"], cfg["branch_lr_end"]) if parent else (cfg["lr_start"], cfg["lr_end"])
             lr = first + (last - first) * fraction
             model.lr_schedule = FloatSchedule(lr)
+            show_progress(current, goal, "采集")
             stats = RolloutStats()
             start = time.monotonic()
             model.learn(batch, reset_num_timesteps=False, callback=stats)
@@ -275,6 +347,7 @@ def train_ppo(run, spec, device, resume):
                     saturation=stats.saturated / batch,
                     **dict(zip(("progress", "time", "offtrack", "contact", "action_change", "completion", "failure"),
                                stats.parts, strict=True))))
+            show_progress(current, goal, f"{model.num_timesteps} 决策  {seconds:.1f}秒")
             k = current - offset
             boundary = k == length or (not parent and current in ends)
             save = boundary or k % cfg["save_interval"] == 0
@@ -286,14 +359,19 @@ def train_ppo(run, spec, device, resume):
                 set_pool()
             if save or validate:
                 model.worker_states = env.env_method("sampler_state")
+                if validate:
+                    show_progress(current, goal, "验证")
                 improved = assess(run, spec, model, current) if validate else False
                 if save:
                     checkpoint(model, run, f"update_{current}")
                 if save or improved:
                     checkpoint(model, run, "latest")
+        show_progress(goal, goal, "完成")
+        end_progress()
         checkpoint(model, run, "final")
         save_json(run / "complete.json", dict(decisions=model.num_timesteps, selected=model.selected_at))
     finally:
+        end_progress()
         env.close()
 
 

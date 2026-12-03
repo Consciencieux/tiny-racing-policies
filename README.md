@@ -37,7 +37,7 @@ uv run python -m unittest discover -s tests
 .\train.ps1 -Method m3_residual_ppo -Seed 11
 ```
 
-关掉窗口后再双击，从 `runs/main/<method>/seed_<seed>/checkpoints/latest.zip` 继续。检查点在开训、每 122 次更新、第 245、733、1,465 次更新，以及验证成绩变好时写入。进度在同目录的 `metrics.csv`，导出的动作网络在 `models/`。
+关掉窗口后再双击，从 `runs/main/<method>/seed_<seed>/checkpoints/latest.zip` 继续。检查点在开训、每 122 次更新、第 245、733、1,465 次更新，以及验证成绩变好时写入。窗口用同一行进度条显示当前更新，完整记录在同目录的 `metrics.csv`。导出的动作网络在 `models/`。
 
 ## 示范与训练
 

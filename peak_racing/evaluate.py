@@ -69,7 +69,7 @@ def paired_laps(rows, baseline):
 def write_evaluation(output, rows, baseline=None):
     path = Path(output)
     path.parent.mkdir(parents=True, exist_ok=True)
-    payload = dict(results=summary(rows), episodes=rows)
+    payload: dict[str, object] = dict(results=summary(rows), episodes=rows)
     if baseline:
         payload["paired_laps"] = paired_laps(rows, baseline)
     path.write_text(json.dumps(payload, indent=2, allow_nan=False))

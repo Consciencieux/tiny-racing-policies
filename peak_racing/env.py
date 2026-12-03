@@ -11,7 +11,7 @@ import numpy as np
 from gymnasium import spaces
 
 from .prepare import DEFAULT_PROJECT, godot_binary, read_simulation
-from .scenarios import CONTRACT, dimension, draw_scenario
+from .scenarios import CONTRACT, Sampler, dimension, draw_scenario
 
 
 class WorldProcess:
@@ -55,8 +55,13 @@ class WorldProcess:
         self.log.seek(max(self.log.tell() - 4500, 0))
         return self.log.read().decode(errors="replace")
 
+    def _stream(self):
+        if self.stream is None:
+            raise RuntimeError("Godot connection is closed")
+        return self.stream
+
     def receive(self):
-        line = self.stream.readline(2**20)
+        line = self._stream().readline(2**20)
         if not line.endswith(b"\n"):
             raise RuntimeError("Godot closed the connection or exceeded the message size. " + self.log_tail())
         packet = json.loads(line)
@@ -65,8 +70,9 @@ class WorldProcess:
         return packet
 
     def request(self, op, **values):
-        self.stream.write(json.dumps(dict(op=op, **values), allow_nan=False).encode() + b"\n")
-        self.stream.flush()
+        stream = self._stream()
+        stream.write(json.dumps(dict(op=op, **values), allow_nan=False).encode() + b"\n")
+        stream.flush()
         return self.receive()
 
     def close(self):
@@ -86,7 +92,7 @@ class WorldProcess:
 class RacingEnv(gym.Env):
     metadata = {"render_modes": []}
 
-    def __init__(self, cfg, project, control="policy", sampler=None):
+    def __init__(self, cfg, project, control="policy", sampler: Sampler | None = None):
         self.cfg, self.project, self.control, self.sampler = cfg, project, control, sampler
         self.observation_space = spaces.Box(-CONTRACT["clip"], CONTRACT["clip"],
                                             (dimension(control == "residual"),), dtype=np.float32)
@@ -101,6 +107,8 @@ class RacingEnv(gym.Env):
         self.pool, self.weak = paths, weak
 
     def sampler_state(self):
+        if self.sampler is None:
+            raise RuntimeError("This environment has no scenario sampler")
         return self.sampler.state()
 
     def _observations(self, packet):
@@ -141,7 +149,7 @@ class RacingEnv(gym.Env):
         return self._observations(packet), packet["info"]
 
     def step(self, action):
-        if self.done:
+        if self.done or self.world is None:
             raise RuntimeError("reset() is required before step()")
         action = np.asarray(action, dtype=np.float32)
         if not self.action_space.contains(action):

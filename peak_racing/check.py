@@ -28,7 +28,7 @@ def check(cfg, project, device="cpu"):
                 print(f"PyTorch policy forward pass: {device} ({label})")
             assert np.count_nonzero(first[168:252:12]) == len(scenario["grid"]) - 1
             action = np.array([0.25, 1.], dtype=np.float32)
-            current = first
+            current = obs = first
             for _ in range(12):
                 obs, reward, terminated, truncated, info = env.step(action)
                 assert not (terminated or truncated) and info["physics_steps"] == 4
@@ -57,8 +57,9 @@ def check(cfg, project, device="cpu"):
         vec.reset()
         new, _, done, info = vec.step(np.array([[0, 1]], dtype=np.float32))
         assert done[0] and info[0]["TimeLimit.truncated"]
-        terminal = info[0]["terminal_observation"]
-        assert terminal[21] == 1 and new[0, 21] == 0
+        terminal = np.asarray(info[0]["terminal_observation"])
+        observations = np.asarray(new)
+        assert float(terminal[21]) == 1 and float(observations[0, 21]) == 0
     finally:
         vec.close()
     print("Godot stepping, terminal observations and reset passed.")
