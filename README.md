@@ -29,6 +29,16 @@ uv run python -m peak_racing check --device cuda
 uv run python -m unittest discover -s tests
 ```
 
+## 在 Windows 上启动
+
+双击 [train.cmd](train.cmd)，默认训练 `m1_ppo`、种子 11。换方法或种子时运行 [train.ps1](train.ps1)：
+
+```powershell
+.\train.ps1 -Method m3_residual_ppo -Seed 11
+```
+
+关掉窗口后再双击，从 `runs/main/<method>/seed_<seed>/checkpoints/latest.zip` 继续。检查点在开训、每 122 次更新、第 245、733、1,465 次更新，以及验证成绩变好时写入。进度在同目录的 `metrics.csv`，导出的动作网络在 `models/`。
+
 ## 示范与训练
 
 先采集一份冻结专家的示范集。默认目标为 20 万决策帧，最后一个回合会完整写出。每个回合单独保存，清单记录场景、步数、结束原因和训练或留出分组。所有训练种子及 M0、M2 共用该数据集。

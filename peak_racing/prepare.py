@@ -57,8 +57,17 @@ def _build(source, output):
         archive.seek(0)
         with tarfile.open(fileobj=archive, mode="r:") as tree:
             tree.extractall(output, filter="data")
-    subprocess.run(["git", "apply", "--no-index", str(SIM / "expert.patch")], cwd=output,
-                   env={**os.environ, "GIT_CEILING_DIRECTORIES": str(output.parent)}, check=True)
+    # git apply rejects CRLF. Windows checkouts rewrite the patch that way.
+    patch = (SIM / "expert.patch").read_bytes().replace(b"\r\n", b"\n")
+    handle = tempfile.NamedTemporaryFile(delete=False, suffix=".patch")
+    normalized = handle.name
+    handle.write(patch)
+    handle.close()
+    try:
+        subprocess.run(["git", "apply", "--no-index", normalized], cwd=output,
+                       env={**os.environ, "GIT_CEILING_DIRECTORIES": str(output.parent)}, check=True)
+    finally:
+        os.remove(normalized)
     shutil.copytree(SIM, output / "game/training", ignore=shutil.ignore_patterns("*.patch"))
     subprocess.run(["dotnet", "build", "game/Racing.Game.csproj", "--disable-build-servers"], cwd=output, check=True)
     subprocess.run([godot_binary(), "--headless", "--path", str(output / "game"),
