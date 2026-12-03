@@ -1,0 +1,64 @@
+env_seed = 743981
+envs = 4
+rollout = 4096
+updates = [245, 733, 1465]
+pilot_updates = [20, 61, 122]
+branch_updates = 977
+validation_interval = 61
+save_interval = 122
+validation_episodes = 48
+validation_seed = 81000
+test_seed = 92000
+demo_steps = 200000
+demo_seed = 66036
+bc_epochs = 30
+bc_patience = 5
+bc_batch = 256
+bc_lr = 0.0003
+lr_start = 0.0003
+lr_end = 0.0001
+branch_lr_end = 0.00005
+
+[ppo]
+batch_size = 256
+n_epochs = 10
+gamma = 0.999
+gae_lambda = 0.95
+clip_range = 0.2
+ent_coef = 0.005
+vf_coef = 0.5
+max_grad_norm = 0.5
+target_kl = 0.02
+
+[mix.basic]
+solo = 0.9
+recovery = 0.1
+
+[mix.speed]
+solo = 0.85
+recovery = 0.15
+
+[mix.traffic]
+solo = 0.3
+duel = 0.4
+four = 0.2
+start_obstacle = 0.1
+
+[mix.branch]
+solo = 0.25
+duel = 0.35
+four = 0.25
+eight = 0.15
+
+[mix.demos]
+solo = 0.5
+duel = 0.2
+four = 0.15
+start_obstacle = 0.05
+recovery = 0.1
+
+# Target speed, following margin, lateral response rate.
+[styles]
+cautious = [0.85, 1.25, 0.85]
+normal = [1.0, 1.0, 1.0]
+assertive = [1.04, 0.9, 1.1]
