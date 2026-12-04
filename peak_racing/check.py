@@ -38,7 +38,9 @@ def check(cfg, project, device="cpu"):
                 previous = current
             assert not np.array_equal(first, previous)
             # Keep the player's pose and course fixed; add a car in the visible lane.
-            other = dict(scene["grid"][0], control="parked", along=scene["grid"][0]["along"] + 12)
+            other = scene["grid"][0].copy()
+            other["control"] = "parked"
+            other["along"] += 12
             scene["grid"].append(other)
             occupied, _ = env.reset(options={"scenario": scene})
             assert np.mean(occupied[-3:] != first[-3:]) > 0.001
@@ -63,7 +65,7 @@ def check(cfg, project, device="cpu"):
                     action, value, log_prob = policy(sample)
                     assert action.device.type == device and all(
                         torch.isfinite(t).all().item() for t in (action, value, log_prob))
-                label = torch.cuda.get_device_name() if device == "cuda" else "CPU"
+                label = {"cuda": torch.cuda.get_device_name(), "mps": "Apple GPU"}.get(device, "CPU")
                 print(f"PyTorch policy forward pass: {device} ({label})")
             assert np.count_nonzero(first[168:252:12]) == len(scenario["grid"]) - 1
             action = np.array([2, 2]) if env.keyboard else np.array([0.25, 1.], dtype=np.float32)

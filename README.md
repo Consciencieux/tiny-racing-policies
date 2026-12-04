@@ -13,15 +13,30 @@
 
 ## 准备环境
 
-需要 Git、uv、Python 3.12 或 3.13、Godot 4.7.2 .NET 和 .NET SDK 11.0.100。把游戏源码克隆到相邻目录，或在已有克隆中执行 `git fetch --tags`。若 Godot 未加入 PATH，用环境变量 `GODOT_BIN` 指定 .NET 版编辑器的可执行文件。
+需要 Git、Python 3.12 或 3.13、Godot 4.7.2 .NET 和 .NET SDK 11.0.100。把游戏源码克隆到相邻目录，或在已有克隆中执行 `git fetch --tags`。若 Godot 未加入 PATH，用环境变量 `GODOT_BIN` 指定 .NET 版编辑器的可执行文件。
 
-在 NVIDIA 训练机上，Python 调用 PyTorch 完成行为克隆及 PPO 的网络计算，Godot 在 CPU 上运行每辆车的物理与赛道规则。Windows x64 的锁文件选择 PyTorch 官方 CUDA 13.0 构建，需要兼容的 NVIDIA 驱动。下列命令在训练仓库根目录运行，最后一行检查显卡、策略前向计算与模拟器采样。[PyTorch 安装说明](https://pytorch.org/get-started/locally/)
+Windows 双击 `train.cmd`，Linux 和 macOS 运行 `./train.sh`。两边都打开同一个设置面板。机器上有 [uv](https://docs.astral.sh/uv/) 时，启动器按 `uv.lock` 准备环境；没有 uv 时，使用 `.venv` 或 PATH 里的 Python 3.12。
+
+Python 调用 PyTorch 完成行为克隆及 PPO 的网络计算，Godot 在 CPU 上运行每辆车的物理与赛道规则。设置面板只列出这台机器上可用的训练设备：有 NVIDIA 显卡时显示 CUDA，Apple 芯片上显示 Metal，两者都没有时只用 CPU，面板里不会出现用不了的选项。Windows x64 的锁文件选择 PyTorch 官方 CUDA 13.0 构建，需要兼容的 NVIDIA 驱动。[PyTorch 安装说明](https://pytorch.org/get-started/locally/)
+
+推荐用 uv，版本和本仓库的锁文件一致：
 
 ```sh
 uv sync --locked
 uv run python -m peak_racing prepare --peak-racing ../Peak-Racing
-uv run python -m peak_racing check --device cuda
+uv run python -m peak_racing check --device auto
 ```
+
+也可以用 pip。[requirements.txt](requirements.txt) 从锁文件导出，并指向 PyTorch 的 CUDA 13.0 索引，这样 Windows 不会装到 CPU 版 torch。
+
+```sh
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python -m peak_racing prepare --peak-racing ../Peak-Racing
+.venv/bin/python -m peak_racing check --device auto
+```
+
+Windows 把 `.venv/bin/python` 换成 `.venv\Scripts\python`。后面的 `uv run python -m` 也可以换成这个解释器。更新依赖后重新导出 [requirements.txt](requirements.txt)，并保留文件开头的 `--extra-index-url`。
 
 `prepare` 从本地 Git 对象库读取发布提交，在新目录 `.racing/player-world-v3` 中构建训练用工程。游戏仓库可以停在开发分支。训练场景直接调用游戏的车辆执行器、电脑车手和比赛规则。Python 通过本机 TCP 向每个独立 Godot 进程发送动作。若已有其他版本的工程，可用 `prepare --output` 指定新目录，并在采集、训练或检查时用 `--project` 选择它。示范集须用本版本重新采集。
 
@@ -33,13 +48,13 @@ uv run python -m unittest discover -s tests
 
 ## 启动训练批次
 
-双击 [train.cmd](train.cmd)，选择 256 维观测或纯视觉，再选择键盘、手柄或两个车手。默认方法为示范预训练后 PPO 微调（`m2_bc_ppo`），种子为 11。也可从 PowerShell 指定训练参数。
+双击 [train.cmd](train.cmd)（Linux 和 macOS 用 `./train.sh`）打开设置面板，用方向键选择观测、车手、方法和设备，回车开始训练。面板默认选中 256 维数值、手柄和示范预训练后 PPO 微调（`m2_bc_ppo`），种子为 11。带参数运行会跳过面板，把参数当成面板的初始选中值。
 
-```powershell
-.\train.ps1 -Observation state -InputMode keyboard -Pilot -Seed 7
-.\train.ps1 -Observation vision -InputMode gamepad -Pilot -Seed 7
-.\train.ps1 -Observation state -InputMode keyboard -BaselineBatch '<同种子 M1 批次路径>' -Pilot -Seed 7
-.\train.ps1 -InputMode both -Method m1_ppo -Seed 11
+```sh
+uv run python -m peak_racing start --observation state --input-mode keyboard --pilot --seed 7
+uv run python -m peak_racing start --observation vision --input-mode gamepad --pilot --seed 7
+uv run python -m peak_racing start --observation state --input-mode keyboard --baseline-batch '<同种子 M1 批次路径>' --pilot --seed 7
+uv run python -m peak_racing start --input-mode both --method m1_ppo --seed 11
 ```
 
 每次新训在 `runs/` 下创建一个带唯一编号的目录，并把共用的算法、种子、课程和预算保存到 `experiment.json`。选两个车手时，先完成键盘车手及其导出，再开始手柄车手。每个车手都有自己的检查点、验证结果和日志。
@@ -61,12 +76,12 @@ models/<state 或 vision>/<批次编号>/
 
 最终模型统一导出到根目录的 `models/`。在游戏里选观测类别和批次下的 `keyboard/` 或 `gamepad/` 模型文件夹。包内的文件名固定，`model.json` 记录批次编号和车手名称。
 
-继续训练时，把脚本打印的批次路径传给 `-ResumeBatch`。省略 `-InputMode` 会接续该批次内的所有车手。已完成的车手会跳过训练，已有模型包会保留。可传 `-Check` 单独检查模拟器。试训用 `-Pilot` 生成独立批次。
+继续训练时，把脚本打印的批次路径传给 `--resume`。省略 `--input-mode` 会接续该批次内的所有车手。已完成的车手会跳过训练，已有模型包会保留。可加 `--check` 单独检查模拟器。试训用 `--pilot` 生成独立批次。
 
-```powershell
-.\train.ps1 -ResumeBatch '<批次路径>'
-.\train.ps1 -ResumeBatch '<批次路径>' -InputMode gamepad
-.\train.ps1 -Check -InputMode both -Device cpu
+```sh
+uv run python -m peak_racing start --resume '<批次路径>'
+uv run python -m peak_racing start --resume '<批次路径>' --input-mode gamepad
+uv run python -m peak_racing start --check --input-mode both --device cpu
 ```
 
 也可以调用同一个批次入口。
@@ -76,7 +91,7 @@ uv run python -m peak_racing batch --input-mode both --method m1_ppo --seed 11
 uv run python -m peak_racing batch --resume "<批次路径>"
 ```
 
-M2 批次自动复用设备、观测和单车课程配比相符的示范集，缺少时在批次内采集，并训练 M0。也可以用 `-BcBatch '<M0 批次路径>'`（或 `batch --bc-batch`）选定同种子、同设备和同示范集的 M0 权重。
+M2 批次自动复用设备、观测和单车课程配比相符的示范集，缺少时在批次内采集，并训练 M0。也可以用 `--bc-batch '<M0 批次路径>'` 选定同种子、同设备和同示范集的 M0 权重。
 
 ### 单车计时与配速验证
 
@@ -90,7 +105,7 @@ M2 批次自动复用设备、观测和单车课程配比相符的示范集，�
 
 当两条验证赛道的两种整圈都有干净成绩时，训练额外保留单车计时检查点 `checkpoints/time_trial.zip`。选取时先比较最低干净完圈率，达到门槛后优先改善最慢一组的相对圈时。可用 `export --checkpoint time_trial` 导出这一版。双击脚本将默认选中的模型导出到根目录的 `models/`。
 
-`-BaselineBatch` 指定已完成的同设备、同观测和同种子 M1 批次。程序从原策略和优化器继续，按当前 M2 的学习率安排、场景种子和新增 PPO 预算训练，对照回放结果写入同批次的 `baseline/<设备>/evaluation/`，两组完成后可在 `<设备>/comparison.json` 对照相同新增步数的成绩。比较各自确定性回放和分任务成功率，另计示范量与 M1 原有训练步数。
+`--baseline-batch` 指定已完成的同设备、同观测和同种子 M1 批次。程序从原策略和优化器继续，按当前 M2 的学习率安排、场景种子和新增 PPO 预算训练，对照回放结果写入同批次的 `baseline/<设备>/evaluation/`，两组完成后可在 `<设备>/comparison.json` 对照相同新增步数的成绩。比较各自确定性回放和分任务成功率，另计示范量与 M1 原有训练步数。
 
 ## 示范与训练
 

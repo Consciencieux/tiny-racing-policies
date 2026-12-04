@@ -20,7 +20,7 @@ from stable_baselines3.common.callbacks import BaseCallback
 from stable_baselines3.common.utils import FloatSchedule
 from stable_baselines3.common.vec_env import DummyVecEnv, SubprocVecEnv
 
-from .demos import load_dataset
+from .demos import VisualSamples, load_dataset
 from .env import RacingEnv
 from .evaluate import (corner_probes, evaluate, pace_report, straight_checks, selection_score,
                        time_trial_score, update_corner_practice, write_evaluation)
@@ -291,10 +291,12 @@ def check_data(spec):
 
 def train_bc(run, spec, device, resume):
     cfg = spec["cfg"]
-    data = load_dataset(check_data(spec), cfg["input_mode"], cfg.get("observation", "state"))
-    if cfg.get("observation") != "vision":
-        data = {key: torch.utils.data.TensorDataset(*(torch.from_numpy(a) for a in pair))
-                for key, pair in data.items()}
+    partitions = load_dataset(check_data(spec), cfg["input_mode"], cfg.get("observation", "state"))
+    data = {
+        key: samples if isinstance(samples, VisualSamples) else torch.utils.data.TensorDataset(
+            *(torch.from_numpy(array) for array in samples))
+        for key, samples in partitions.items()
+    }
     sampler = None
     launch_fraction = cfg.get("bc_launch_fraction", 0.)
     if launch_fraction:

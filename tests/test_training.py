@@ -19,11 +19,19 @@ from peak_racing.train import checkpoint, restore_rng
 
 class TrainingContracts(unittest.TestCase):
     def test_device_selection(self):
-        with patch("torch.cuda.is_available", return_value=False):
+        with patch("torch.cuda.is_available", return_value=False), \
+                patch("torch.backends.mps.is_available", return_value=False):
             self.assertEqual(training_device("auto"), "cpu")
             with self.assertRaisesRegex(ValueError, "CUDA is unavailable"):
                 training_device("cuda")
-        with patch("torch.cuda.is_available", return_value=True):
+            with self.assertRaisesRegex(ValueError, "Metal is unavailable"):
+                training_device("mps")
+        with patch("torch.cuda.is_available", return_value=False), \
+                patch("torch.backends.mps.is_available", return_value=True):
+            self.assertEqual(training_device("auto"), "mps")
+            self.assertEqual(training_device("mps"), "mps")
+        with patch("torch.cuda.is_available", return_value=True), \
+                patch("torch.backends.mps.is_available", return_value=False):
             self.assertEqual(training_device("auto"), "cuda")
             self.assertEqual(training_device("cuda"), "cuda")
             self.assertEqual(training_device("cpu"), "cpu")
@@ -99,7 +107,9 @@ class TrainingContracts(unittest.TestCase):
             for method in ("m1_ppo", "m3_residual_ppo"):
                 env = RacingEnv(cfg, work, "residual" if method == "m3_residual_ppo" else "policy")
                 model = new_ppo(env, cfg, 11, "cpu", method)
-                observations = np.random.default_rng(9).normal(size=(8, *env.observation_space.shape)).astype(np.float32)
+                shape = env.observation_space.shape
+                assert shape is not None
+                observations = np.random.default_rng(9).normal(size=(8, *shape)).astype(np.float32)
                 if method == "m3_residual_ppo":
                     np.testing.assert_array_equal(model.predict(observations, deterministic=True)[0], np.ones((8, 2)))
                 path = Path(work) / method
@@ -122,7 +132,8 @@ class TrainingContracts(unittest.TestCase):
             manifest = path / "manifest.json"
             manifest.write_text(json.dumps({"game_revision": REVISION, "input_mode": "gamepad", "episodes": records}))
             sets = load_dataset(path, "gamepad")
-            self.assertTrue((sets["train"][0] == 0).all() and (sets["holdout"][0] == 1).all())
+            np.testing.assert_array_equal(sets["train"][0], 0)
+            np.testing.assert_array_equal(sets["holdout"][0], 1)
             records[-1]["episode_id"] = 0
             manifest.write_text(json.dumps({"game_revision": REVISION, "input_mode": "gamepad", "episodes": records}))
             with self.assertRaises(ValueError):

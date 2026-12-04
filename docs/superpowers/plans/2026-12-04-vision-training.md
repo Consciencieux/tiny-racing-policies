@@ -35,7 +35,7 @@
 ## 1. 统一启动与输出目录
 
 - [x] 双击 [train.cmd](../../../train.cmd) 后先选「256 维观测」或「纯视觉」，再选「键盘」「手柄」或「两个车手」。默认观测沿用现有数值模式，默认操作设备沿用手柄。脚本把选择传给同一个批次命令。
-- [x] 在 [train.ps1](../../../train.ps1) 增加 `-Observation state|vision`，Python 对应 `batch --observation state|vision`。两者共用现有的 `InputMode`、算法、种子、试训和续训参数。两台车手在同批次串行执行，各自训练和导出模型。
+- [x] 启动面板 [panel.py](../../../peak_racing/panel.py) 选择观测和输入设备，`batch` 对应 `--observation state|vision`。两者共用现有的 `InputMode`、算法、种子、试训和续训参数。两台车手在同批次串行执行，各自训练和导出模型。
 - [x] 在批次配置和模型的 `model.json` 写入观测类型、输入设备、算法和批次编号。续训读取原配置，跨观测方式或跨输入设备的检查点在开始采样前报出明确错误。
 - [x] [batch.py](../../../peak_racing/batch.py) 按下面布局保存结果。模型包文件名继续使用 `policy.onnx`、`model.json`、`observation.json`。
 - [x] 现有已导出的数值模型按原批次名归入数值类。先校验完整模型包和目标路径，遇到同名目录时保留原件。仍有兼容性限制的旧版模型保留其标识。

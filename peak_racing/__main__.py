@@ -1,5 +1,4 @@
 import argparse
-import json
 from pathlib import Path
 
 from .prepare import DEFAULT_PROJECT, ROOT, prepare
@@ -19,8 +18,8 @@ def parser():
     common.add_argument("--observation", choices=["state", "vision"])
     common.add_argument("--project", type=Path, help="prepared directory containing game/")
     device = argparse.ArgumentParser(add_help=False)
-    device.add_argument("--device", choices=["auto", "cpu", "cuda"], default="auto",
-                        help="auto uses CUDA when available, otherwise CPU")
+    device.add_argument("--device", choices=["auto", "cpu", "cuda", "mps"], default="auto",
+                        help="auto uses CUDA or Metal when available, otherwise CPU")
     batch = sub.add_parser("batch", parents=[device], help="train one or both devices under one batch")
     batch.add_argument("--input-mode", choices=["gamepad", "keyboard", "both"])
     batch.add_argument("--observation", choices=["state", "vision"])
@@ -33,6 +32,21 @@ def parser():
     batch.add_argument("--runs", type=Path)
     batch.add_argument("--bc-batch", type=Path)
     batch.add_argument("--resume", type=Path, help="resume an existing batch directory")
+
+    start = sub.add_parser("start", parents=[device], help="show the training panel, then train or check")
+    start.add_argument("--observation", choices=["state", "vision"])
+    start.add_argument("--input-mode", choices=["gamepad", "keyboard", "both"])
+    start.add_argument("--method", choices=METHODS)
+    start.add_argument("--seed", type=int)
+    start.add_argument("--baseline-batch", type=Path)
+    start.add_argument("--bc-batch", type=Path)
+    start.add_argument("--config", type=Path)
+    start.add_argument("--project", type=Path)
+    start.add_argument("--runs", type=Path)
+    start.add_argument("--resume", type=Path, help="resume an existing batch directory")
+    start.add_argument("--pilot", action="store_true")
+    start.add_argument("--check", action="store_true")
+    start.add_argument("--choose", action="store_true", help="always open the panel")
 
     sub.add_parser("check", parents=[common, device], help="exercise the policy device and real cars without optimization")
     demos = sub.add_parser("demos", parents=[common])
@@ -75,55 +89,77 @@ def default_data(cfg):
     return (root / "vision" if cfg.get("observation") == "vision" else root) / cfg["input_mode"]
 
 
+def launch_batch(args, cfg, project):
+    """Create or resume a batch. Shared by the `batch` command and the start panel."""
+    from .batch import create_batch, run_batch
+
+    modes = (("keyboard", "gamepad") if args.input_mode == "both"
+             else (args.input_mode,) if args.input_mode else None)
+    if args.resume:
+        if (any(value is not None for value in (args.config, args.project, args.runs, args.method, args.seed, args.bc_batch, args.baseline_batch, args.observation))
+                or args.pilot):
+            raise ValueError("--resume uses the existing batch configuration")
+        run_batch(args.resume, args.device, modes)
+        return
+    seed = args.seed if args.seed is not None else (7 if args.pilot else 11)
+    if seed < 0:
+        raise ValueError("--seed must be non-negative")
+    cfg["observation"] = args.observation or cfg.get("observation", "state")
+    method = args.method or "m2_bc_ppo"
+    if args.bc_batch and method != "m2_bc_ppo":
+        raise ValueError("--bc-batch is only used by m2_bc_ppo")
+    batch = create_batch(args.runs or ROOT / "runs", cfg, project, method, seed,
+                         modes or (cfg["input_mode"],), pilot=args.pilot, bc_batch=args.bc_batch, baseline_batch=args.baseline_batch)
+    run_batch(batch, args.device)
+
+
+def command_config(args):
+    from .scenarios import config
+    cfg = config(args.config)
+    if args.observation:
+        cfg["observation"] = args.observation
+    if args.input_mode:
+        cfg["input_mode"] = args.input_mode
+    return cfg
+
+
 def main():
     cli = parser()
     args = cli.parse_args()
     if args.command == "prepare":
         prepare(args.peak_racing, args.output)
         return
-    from .scenarios import config
+    if args.command == "start":
+        from .panel import start
+        try:
+            start(args)
+        except ValueError as error:
+            cli.error(str(error))
+        return
     project: Path = getattr(args, "project", None) or DEFAULT_PROJECT
     if hasattr(args, "device"):
         from .models import training_device
         args.device = training_device(args.device)
     if args.command == "batch":
-        from .batch import create_batch, run_batch
-        modes = (("keyboard", "gamepad") if args.input_mode == "both"
-                 else (args.input_mode,) if args.input_mode else None)
-        if args.resume:
-            if (any(value is not None for value in (args.config, args.project, args.runs, args.method, args.seed, args.bc_batch, args.baseline_batch, args.observation))
-                    or args.pilot):
-                cli.error("--resume uses the existing batch configuration")
-            run_batch(args.resume, args.device, modes)
-        else:
-            cfg = config(args.config)
-            seed = args.seed if args.seed is not None else (7 if args.pilot else 11)
-            if seed < 0:
-                cli.error("--seed must be non-negative")
-            cfg["observation"] = args.observation or cfg.get("observation", "state")
-            method = args.method or "m2_bc_ppo"
-            if args.bc_batch and method != "m2_bc_ppo":
-                cli.error("--bc-batch is only used by m2_bc_ppo")
-            batch = create_batch(args.runs or ROOT / "runs", cfg, project, method, seed,
-                                 modes or (cfg["input_mode"],), pilot=args.pilot, bc_batch=args.bc_batch, baseline_batch=args.baseline_batch)
-            run_batch(batch, args.device)
+        from .scenarios import config
+        cfg = config(args.config)
+        try:
+            launch_batch(args, cfg, project)
+        except ValueError as error:
+            cli.error(str(error))
         return
 
-    if hasattr(args, "config"):
-        cfg = config(args.config)
-        if args.observation:
-            cfg["observation"] = args.observation
-        if args.input_mode:
-            cfg["input_mode"] = args.input_mode
     if args.command == "check":
         from .check import check
-        check(cfg, project, args.device)
+        check(command_config(args), project, args.device)
     elif args.command == "demos":
         from .demos import collect
+        cfg = command_config(args)
         output = args.output or default_data(cfg)
         collect(cfg, project, output, cfg["demo_steps"] if args.steps is None else args.steps)
     elif args.command in ("train", "pilot", "run-matrix"):
         from .train import initialize, execute, read_run
+        cfg = command_config(args)
         args.data = args.data or default_data(cfg)
         pilot = args.command == "pilot"
         runs = (args.runs or ROOT / "runs" / ("pilot" if pilot else "main")) / cfg.get("observation", "state") / cfg["input_mode"]
@@ -164,6 +200,7 @@ def main():
         export_run(args.run, args.output, args.checkpoint)
     elif args.command == "evaluate":
         from .evaluate import evaluate, write_evaluation
+        cfg = command_config(args)
         predict, control = None, "expert"
         if args.run:
             from stable_baselines3 import PPO

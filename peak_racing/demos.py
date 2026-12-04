@@ -2,6 +2,7 @@ import json
 from pathlib import Path
 
 import numpy as np
+from torch.utils.data import Dataset
 
 from .env import RacingEnv
 from .prepare import REVISION
@@ -50,7 +51,7 @@ def collect(cfg, project, output, target):
     (output / "manifest.json").write_text(json.dumps(manifest, indent=2))
 
 
-class VisualSamples:
+class VisualSamples(Dataset[tuple[np.ndarray, np.ndarray]]):
     """Keep one memory map per episode and assemble only the requested frame stacks."""
     def __init__(self, episodes):
         self.frames = [frames for frames, _ in episodes]
