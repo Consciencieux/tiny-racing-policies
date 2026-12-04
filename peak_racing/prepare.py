@@ -9,7 +9,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parent.parent
 SIM = ROOT / "simulator"
-DEFAULT_PROJECT = ROOT / ".racing" / "world"
+DEFAULT_PROJECT = ROOT / ".racing" / "player-world"
 RELEASE = "v0.1.0"
 REVISION = "766674bf53ca46adeb944fc57acec41b3004532e"
 
@@ -19,7 +19,7 @@ def read_simulation(project):
     if not manifest.exists():
         raise FileNotFoundError(f"Run prepare for Peak Racing {RELEASE}: missing {manifest}")
     simulation = json.loads(manifest.read_text())
-    if simulation.get("revision") != REVISION:
+    if simulation.get("revision") != REVISION or simulation.get("player_input") != 1:
         raise ValueError(f"{project} requires a fresh prepare for Peak Racing {RELEASE}")
     return simulation
 
@@ -58,7 +58,8 @@ def _build(source, output):
         with tarfile.open(fileobj=archive, mode="r:") as tree:
             tree.extractall(output, filter="data")
     # git apply rejects CRLF. Windows checkouts rewrite the patch that way.
-    patch = (SIM / "expert.patch").read_bytes().replace(b"\r\n", b"\n")
+    patch = b"".join((SIM / name).read_bytes().replace(b"\r\n", b"\n")
+                     for name in ("expert.patch", "player-input.patch"))
     handle = tempfile.NamedTemporaryFile(delete=False, suffix=".patch")
     normalized = handle.name
     handle.write(patch)
@@ -73,7 +74,7 @@ def _build(source, output):
     subprocess.run([godot_binary(), "--headless", "--path", str(output / "game"),
                     "--editor", "--import"], cwd=output, check=True)
     (output / "simulation.json").write_text(json.dumps(dict(
-        source=str(source), release=RELEASE, revision=REVISION,
+        source=str(source), release=RELEASE, revision=REVISION, player_input=1,
         godot=subprocess.check_output([godot_binary(), "--version"], text=True).strip(),
         dotnet=subprocess.check_output(["dotnet", "--version"], cwd=output, text=True).strip())))
     print(f"Peak Racing {RELEASE} training scene ready in {output / 'game'}")

@@ -3,7 +3,6 @@ from collections import defaultdict
 from pathlib import Path
 from statistics import mean, median
 
-import numpy as np
 
 from .env import RacingEnv
 from .scenarios import evaluation_cases
@@ -16,7 +15,7 @@ def evaluate(cfg, project, control, predict, split, episodes):
             obs, _ = env.reset(options={"scenario": spec})
             total, steps = 0., 0
             while True:
-                action = predict(obs[None])[0] if predict else np.zeros(2, np.float32)
+                action = predict(obs[None])[0] if predict else env.neutral_action
                 obs, reward, terminated, truncated, info = env.step(action)
                 total += reward
                 steps += 1

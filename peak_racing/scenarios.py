@@ -21,6 +21,9 @@ VALIDATION_GROUPS = ("solo", "duel", "four", "recovery")
 def config(path=None):
     with Path(path or ROOT / "experiment.toml").open("rb") as file:
         cfg = tomllib.load(file)
+    cfg.setdefault("input_mode", "gamepad")
+    if cfg["input_mode"] not in ("keyboard", "gamepad"):
+        raise ValueError("Expected keyboard or gamepad input")
     batch = cfg["ppo"]["batch_size"]
     if cfg["envs"] <= 0 or cfg["rollout"] % cfg["envs"] or cfg["rollout"] % batch:
         raise ValueError("rollout must be divisible by envs and batch_size")
@@ -52,6 +55,7 @@ class GridSlot(TypedDict):
 
 
 class Scenario(TypedDict):
+    input_mode: str
     track: str
     split: str
     seed: int
@@ -98,7 +102,7 @@ def draw_scenario(cfg, group, seed, split, control, *, paired_slot=0, track=None
         grid.append(slot)
     local = task in ("pass_straight", "pass_bend", "follow", "side_by_side", "recovery", "obstacle")
     scenario: Scenario = {
-        "track": str(track), "split": str(split), "seed": int(seed), "task": str(task), "grid": grid, "laps": 1,
+        "input_mode": cfg["input_mode"], "track": str(track), "split": str(split), "seed": int(seed), "task": str(task), "grid": grid, "laps": 1,
         "origin": float(rng.random()) if local or split == "train" else 0.,
         "distance": 180. if local else 0., "seconds": 60. if local else 0.,
         "start": "stationary", "surface": "dry",

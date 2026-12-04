@@ -27,7 +27,7 @@
   "clip": 5,
   "action": [
     "steering_right",
-    "throttle_minus_brake"
+    "accelerator_minus_brake_input"
   ],
   "residual_scale": [
     0.35,

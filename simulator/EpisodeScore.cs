@@ -40,9 +40,10 @@ internal sealed class EpisodeScore
         motion.Enqueue((0, 0));
     }
 
-    public void Begin(Vector2 action, Vector2 previous)
+    public void Begin() => Array.Clear(Parts);
+
+    public void ScoreActionChange(Vector2 action, Vector2 previous)
     {
-        Array.Clear(Parts);
         Parts[4] = -0.002f * action.DistanceSquaredTo(previous);
     }
 

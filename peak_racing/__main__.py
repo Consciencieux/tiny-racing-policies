@@ -15,16 +15,28 @@ def parser():
     build.add_argument("--output", type=Path, default=DEFAULT_PROJECT)
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--config", type=Path, default=ROOT / "experiment.toml")
+    common.add_argument("--input-mode", choices=["gamepad", "keyboard"])
     common.add_argument("--project", type=Path, help="prepared directory containing game/")
     device = argparse.ArgumentParser(add_help=False)
     device.add_argument("--device", choices=["auto", "cpu", "cuda"], default="auto",
                         help="auto uses CUDA when available, otherwise CPU")
+    batch = sub.add_parser("batch", parents=[device], help="train one or both devices under one batch")
+    batch.add_argument("--input-mode", choices=["gamepad", "keyboard", "both"])
+    batch.add_argument("--method", choices=METHODS)
+    batch.add_argument("--seed", type=int)
+    batch.add_argument("--pilot", action="store_true")
+    batch.add_argument("--config", type=Path)
+    batch.add_argument("--project", type=Path)
+    batch.add_argument("--runs", type=Path)
+    batch.add_argument("--bc-batch", type=Path)
+    batch.add_argument("--resume", type=Path, help="resume an existing batch directory")
+
     sub.add_parser("check", parents=[common, device], help="exercise the policy device and real cars without optimization")
     demos = sub.add_parser("demos", parents=[common])
-    demos.add_argument("--output", type=Path, default=ROOT / "data/demos")
+    demos.add_argument("--output", type=Path)
     demos.add_argument("--steps", type=int)
     train = argparse.ArgumentParser(parents=[common, device], add_help=False)
-    train.add_argument("--data", type=Path, default=ROOT / "data/demos")
+    train.add_argument("--data", type=Path)
     train.add_argument("--runs", type=Path)
     for name in ("train", "pilot"):
         p = sub.add_parser(name, parents=[train])
@@ -56,7 +68,8 @@ def parser():
 
 
 def main():
-    args = parser().parse_args()
+    cli = parser()
+    args = cli.parse_args()
     if args.command == "prepare":
         prepare(args.peak_racing, args.output)
         return
@@ -65,18 +78,44 @@ def main():
     if hasattr(args, "device"):
         from .models import training_device
         args.device = training_device(args.device)
+    if args.command == "batch":
+        from .batch import create_batch, run_batch
+        modes = (("keyboard", "gamepad") if args.input_mode == "both"
+                 else (args.input_mode,) if args.input_mode else None)
+        if args.resume:
+            if (any(value is not None for value in (args.config, args.project, args.runs, args.method, args.seed, args.bc_batch))
+                    or args.pilot):
+                cli.error("--resume uses the existing batch configuration")
+            run_batch(args.resume, args.device, modes)
+        else:
+            cfg = config(args.config)
+            seed = args.seed if args.seed is not None else (7 if args.pilot else 11)
+            if seed < 0:
+                cli.error("--seed must be non-negative")
+            method = args.method or "m1_ppo"
+            if args.bc_batch and method != "m2_bc_ppo":
+                cli.error("--bc-batch is only used by m2_bc_ppo")
+            batch = create_batch(args.runs or ROOT / "runs", cfg, project, method, seed,
+                                 modes or (cfg["input_mode"],), pilot=args.pilot, bc_batch=args.bc_batch)
+            run_batch(batch, args.device)
+        return
+
+    if hasattr(args, "config"):
+        cfg = config(args.config)
+        if args.input_mode:
+            cfg["input_mode"] = args.input_mode
     if args.command == "check":
         from .check import check
-        check(config(args.config), project, args.device)
+        check(cfg, project, args.device)
     elif args.command == "demos":
         from .demos import collect
-        cfg = config(args.config)
-        collect(cfg, project, args.output, cfg["demo_steps"] if args.steps is None else args.steps)
+        output = args.output or ROOT / "data/demos" / cfg["input_mode"]
+        collect(cfg, project, output, cfg["demo_steps"] if args.steps is None else args.steps)
     elif args.command in ("train", "pilot", "run-matrix"):
         from .train import initialize, execute, read_run
-        cfg = config(args.config)
+        args.data = args.data or ROOT / "data/demos" / cfg["input_mode"]
         pilot = args.command == "pilot"
-        runs = args.runs or ROOT / "runs" / ("pilot" if pilot else "main")
+        runs = (args.runs or ROOT / "runs" / ("pilot" if pilot else "main")) / cfg["input_mode"]
         seeds = args.seeds if args.command == "run-matrix" else [args.seed]
         methods = [args.method] if getattr(args, "method", None) else METHODS
         for seed in seeds:
@@ -110,17 +149,8 @@ def main():
         verify_export(args.model)
         print("ONNX actions agree with the PyTorch reference.")
     elif args.command == "export":
-        from stable_baselines3 import PPO
-        from .models import export_actor
-        from .train import read_run
-        spec = read_run(args.run)
-        model = PPO.load(args.run / "checkpoints" / f"{args.checkpoint}.zip", device="cpu")
-        capability = {}
-        if args.checkpoint == "selected":
-            selected_at = getattr(model, "selected_at")
-            report = args.run / "evaluation" / f"validation_{selected_at:05d}.json"
-            capability = json.loads(report.read_text())["results"]
-        export_actor(model.policy, spec["method"], args.output, capability)
+        from .train import export_run
+        export_run(args.run, args.output, args.checkpoint)
     elif args.command == "evaluate":
         from .evaluate import evaluate, write_evaluation
         predict, control = None, "expert"
@@ -134,11 +164,13 @@ def main():
             model = PPO.load(args.run / "checkpoints/selected.zip", device="cpu")
             predict = lambda x: model.predict(x, deterministic=True)[0]
         else:
-            cfg = config(args.config)
             if args.model:
                 from .models import FrozenActor
                 predict = FrozenActor(args.model)
                 control = predict.control
+                cfg["input_mode"] = predict.input_mode
+        if args.input_mode and cfg["input_mode"] != args.input_mode:
+            raise ValueError("Requested device differs from the saved policy")
         count = args.episodes if args.episodes is not None else (800 if args.split == "test" else cfg["validation_episodes"])
         rows = evaluate(cfg, project, control, predict, args.split, count)
         baseline = evaluate(cfg, project, "expert", None, args.split, count) if args.paired_t0 else None

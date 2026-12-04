@@ -96,7 +96,9 @@ class RacingEnv(gym.Env):
         self.cfg, self.project, self.control, self.sampler = cfg, project, control, sampler
         self.observation_space = spaces.Box(-CONTRACT["clip"], CONTRACT["clip"],
                                             (dimension(control == "residual"),), dtype=np.float32)
-        self.action_space = spaces.Box(-1., 1., (2,), dtype=np.float32)
+        self.keyboard = cfg["input_mode"] == "keyboard"
+        self.action_space = spaces.MultiDiscrete([3, 3]) if self.keyboard else spaces.Box(-1., 1., (2,), dtype=np.float32)
+        self.neutral_action = np.ones(2, np.int64) if self.keyboard else np.zeros(2, np.float32)
         self.world = None
         self.done = True
         self.pool = []
@@ -127,6 +129,8 @@ class RacingEnv(gym.Env):
             self.scenario = self.sampler.sample(self.control)
         else:
             self.scenario = draw_scenario(self.cfg, "solo", int(self.np_random.integers(2**31)), "train", self.control)
+        if self.scenario["input_mode"] != self.cfg["input_mode"]:
+            raise ValueError("Scenario uses another input device")
         if self.scenario["grid"][0]["control"] != self.control:
             raise ValueError("Observation/action mode differs from the scenario")
         self.frozen = {}
@@ -140,6 +144,8 @@ class RacingEnv(gym.Env):
                 path = str(rng.choice(self.weak if draw >= 0.8 and self.weak else self.pool))
                 if path not in self.sessions:
                     self.sessions[path] = FrozenActor(Path(path))
+                if self.sessions[path].input_mode != self.cfg["input_mode"]:
+                    raise ValueError("Opponent uses another input device")
                 self.frozen[i] = self.sessions[path]
                 entry["control"] = self.frozen[i].control
         if self.world is None:
@@ -151,14 +157,14 @@ class RacingEnv(gym.Env):
     def step(self, action):
         if self.done or self.world is None:
             raise RuntimeError("reset() is required before step()")
-        action = np.asarray(action, dtype=np.float32)
-        if not self.action_space.contains(action):
+        action = np.asarray(action) if self.keyboard else np.asarray(action, dtype=np.float32)
+        if (self.keyboard and not np.issubdtype(action.dtype, np.integer)) or not self.action_space.contains(action):
             raise ValueError(f"Invalid policy action {action}")
-        actions = {0: action.tolist()}
+        actions = {0: (action - 1 if self.keyboard else action).tolist()}
         for actor in set(self.frozen.values()):
             indices = [i for i, frozen in self.frozen.items() if frozen is actor]
             for i, predicted in zip(indices, actor(np.stack([self.frames[i] for i in indices])), strict=True):
-                actions[i] = predicted.tolist()
+                actions[i] = (predicted - 1 if self.keyboard else predicted).tolist()
         packet = self.world.request("step", actions=actions)
         obs = self._observations(packet)
         info = packet["info"]

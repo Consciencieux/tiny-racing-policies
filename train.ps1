@@ -1,23 +1,47 @@
-﻿# 启动一次 Peak Racing v0.1.0 车手训练。
-# 示例：
-#   .\train.ps1
-#   .\train.ps1 -Method m3_residual_ppo -Seed 11
-#   .\train.ps1 -Pilot -Seed 7
-#   .\train.ps1 -Check
+﻿# 启动或继续一个 Peak Racing 车手训练批次。
 param(
     [ValidateSet('m0_bc', 'm1_ppo', 'm2_bc_ppo', 'm3_residual_ppo')]
     [string]$Method = 'm1_ppo',
-    [int]$Seed = 11,
+    [ValidateRange(0, 2147483647)]
+    [int]$Seed,
+    [ValidateSet('gamepad', 'keyboard', 'both')]
+    [string]$InputMode,
+    [ValidateSet('auto', 'cpu', 'cuda')]
+    [string]$Device = 'auto',
+    [string]$ResumeBatch,
+    [string]$BcBatch,
+    [string]$Config,
     [switch]$Pilot,
-    [switch]$Check
+    [switch]$Check,
+    [switch]$ChooseInputMode
 )
 
-$ErrorActionPreference = 'Continue'
-$Root = $PSScriptRoot
-Set-Location -LiteralPath $Root
+$ErrorActionPreference = 'Stop'
+Set-Location -LiteralPath $PSScriptRoot
 
-if ($Seed -lt 0) {
-    throw "Seed 必须是非负整数。"
+if ($ChooseInputMode -and -not $InputMode) {
+    Write-Host '[1] 键盘车手'
+    Write-Host '[2] 手柄车手'
+    Write-Host '[3] 两个车手'
+    do {
+        $selection = Read-Host '选择要训练的车手（1、2 或 3，回车选手柄）'
+    } until ($selection -in @('', '1', '2', '3'))
+    $InputMode = switch ($selection) {
+        '1' { 'keyboard' }
+        '3' { 'both' }
+        default { 'gamepad' }
+    }
+}
+
+if ($ResumeBatch -and ($PSBoundParameters.ContainsKey('Method') -or $PSBoundParameters.ContainsKey('Seed') -or
+        $Pilot -or $BcBatch -or $Config -or $Check)) {
+    throw '继续训练使用批次中保存的设置。可指定车手和计算设备。'
+}
+if ($ResumeBatch) {
+    $ResumeBatch = (Resolve-Path -LiteralPath $ResumeBatch).Path
+}
+if ($BcBatch) {
+    $BcBatch = (Resolve-Path -LiteralPath $BcBatch).Path
 }
 
 $env:UV_SYSTEM_CERTS = '1'
@@ -30,79 +54,47 @@ if (-not (Test-Path -LiteralPath $env:GODOT_BIN)) {
     throw "找不到 Godot .NET 编辑器：$($env:GODOT_BIN)。设置 GODOT_BIN 后重试。"
 }
 
-$PeakCandidates = @(
-    (Join-Path $Root '..\Peak-Racing'),
-    'D:\Documents\Development\Peak-Racing'
-)
-$Peak = $null
-foreach ($candidate in $PeakCandidates) {
-    if (Test-Path -LiteralPath (Join-Path $candidate '.git')) {
-        $Peak = (Resolve-Path -LiteralPath $candidate).Path
-        break
-    }
-}
-if (-not $Peak) {
-    throw "找不到 Peak Racing 仓库。"
-}
-
-if (-not $Pilot -and $Method -in @('m0_bc', 'm2_bc_ppo')) {
-    $manifest = Join-Path $Root 'data\demos\manifest.json'
-    if (-not (Test-Path -LiteralPath $manifest)) {
-        throw "M0 和 M2 需要示范集。先在本目录运行：uv run python -m peak_racing demos"
-    }
-}
-if (-not $Pilot -and $Method -eq 'm2_bc_ppo') {
-    $bc = Join-Path $Root "runs\main\m0_bc\seed_$Seed\complete.json"
-    if (-not (Test-Path -LiteralPath $bc)) {
-        throw "M2 需要同一种子的 M0 已经训练完成：$bc"
-    }
-}
-
-Write-Host "安装 Python 依赖"
+Write-Host '安装 Python 依赖'
 & uv sync --locked
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-$World = Join-Path $Root '.racing\world'
-$Manifest = Join-Path $World 'simulation.json'
-if (-not (Test-Path -LiteralPath $Manifest)) {
+$World = Join-Path $PSScriptRoot '.racing\player-world'
+if (-not $ResumeBatch -and -not (Test-Path -LiteralPath (Join-Path $World 'simulation.json'))) {
+    $PeakCandidates = @(
+        (Join-Path $PSScriptRoot '..\Peak-Racing'),
+        'D:\Documents\Development\Peak-Racing'
+    )
+    $Peak = $PeakCandidates | Where-Object {
+        Test-Path -LiteralPath (Join-Path $_ '.git')
+    } | Select-Object -First 1
+    if (-not $Peak) { throw '找不到 Peak Racing 仓库。' }
     Write-Host "从 Peak Racing v0.1.0 构建训练工程：$Peak"
     & uv run python -u -m peak_racing prepare --peak-racing $Peak --output $World
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 
 if ($Check) {
-    Write-Host "检查车辆步进和 CUDA 前向计算"
-    & uv run python -u -m peak_racing check --device cuda
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-}
-
-$LogDir = Join-Path $Root 'runs\logs'
-New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
-$Stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-if ($Pilot) {
-    $RunName = "pilot-seed$Seed"
-    $TrainArgs = @('run', 'python', '-u', '-m', 'peak_racing', 'pilot', '--seed', "$Seed")
-    $RunDir = Join-Path $Root "runs\pilot"
-} else {
-    $RunName = "$Method-seed$Seed"
-    $TrainArgs = @('run', 'python', '-u', '-m', 'peak_racing', 'train', '--method', $Method, '--seed', "$Seed")
-    $RunDir = Join-Path $Root "runs\main\$Method\seed_$Seed"
-}
-$Log = Join-Path $LogDir "$RunName-$Stamp.log"
-$Latest = Join-Path $RunDir 'checkpoints\latest.zip'
-$Complete = Join-Path $RunDir 'complete.json'
-if (-not $Pilot -and (Test-Path -LiteralPath $Complete)) {
-    Write-Host "这次运行已经完成：$RunDir"
+    $modes = if ($InputMode -eq 'both') { 'keyboard', 'gamepad' } else { $InputMode }
+    foreach ($mode in $modes) {
+        $CheckArgs = @('run', 'python', '-u', '-m', 'peak_racing', 'check', '--device', $Device)
+        if ($mode) { $CheckArgs += @('--input-mode', $mode) }
+        if ($Config) { $CheckArgs += @('--config', $Config) }
+        & uv @CheckArgs
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    }
     exit 0
 }
-if (-not $Pilot -and (Test-Path -LiteralPath $Latest)) {
-    Write-Host "从最近的检查点继续：$RunDir"
-    $TrainArgs = @('run', 'python', '-u', '-m', 'peak_racing', 'resume', '--run', $RunDir)
+
+$TrainArgs = @('run', 'python', '-u', '-m', 'peak_racing', 'batch', '--device', $Device)
+if ($InputMode) { $TrainArgs += @('--input-mode', $InputMode) }
+if ($ResumeBatch) {
+    $TrainArgs += @('--resume', $ResumeBatch)
+} else {
+    $TrainArgs += @('--method', $Method)
+    if ($PSBoundParameters.ContainsKey('Seed')) { $TrainArgs += @('--seed', "$Seed") }
+    if ($Pilot) { $TrainArgs += '--pilot' }
+    if ($BcBatch) { $TrainArgs += @('--bc-batch', $BcBatch) }
+    if ($Config) { $TrainArgs += @('--config', $Config) }
 }
-Write-Host "开始训练：$RunName"
-Write-Host "日志：$Log"
-Write-Host "运行目录：$RunDir"
-$env:PEAK_RACING_LOG = $Log
-[System.IO.File]::WriteAllText($Log, "开始训练：$RunName`r`n运行目录：$RunDir`r`n", [System.Text.UTF8Encoding]::new($false))
 & uv @TrainArgs
 exit $LASTEXITCODE

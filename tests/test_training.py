@@ -1,3 +1,4 @@
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -91,22 +92,39 @@ class TrainingContracts(unittest.TestCase):
                 export_actor(model.policy, method, run / method)
                 verify_export(run / method)
 
+    def test_keyboard_action_and_onnx_agree_with_ppo(self):
+        from peak_racing.models import FrozenActor
+        cfg = dict(config(), input_mode="keyboard")
+        with tempfile.TemporaryDirectory() as work:
+            for method in ("m1_ppo", "m3_residual_ppo"):
+                env = RacingEnv(cfg, work, "residual" if method == "m3_residual_ppo" else "policy")
+                model = new_ppo(env, cfg, 11, "cpu", method)
+                observations = np.random.default_rng(9).normal(size=(8, *env.observation_space.shape)).astype(np.float32)
+                if method == "m3_residual_ppo":
+                    np.testing.assert_array_equal(model.predict(observations, deterministic=True)[0], np.ones((8, 2)))
+                path = Path(work) / method
+                export_actor(model.policy, method, path, batch_id="batch_123")
+                metadata = json.loads((path / "model.json").read_text())
+                self.assertEqual(metadata["name"], "batch_123_keyboard")
+                self.assertEqual(metadata["batch_id"], "batch_123")
+                np.testing.assert_array_equal(FrozenActor(path)(observations),
+                                              model.predict(observations, deterministic=True)[0])
+
     def test_demonstrations_split_by_episode(self):
-        import json
         with tempfile.TemporaryDirectory() as work:
             path = Path(work)
             records = []
             for i, partition in enumerate(("train", "holdout")):
                 name = f"{i}.npz"
                 np.savez(path / name, obs=np.full((3, 256), i, dtype=np.float32),
-                         executed_action=np.zeros((3, 2), np.float32))
+                         player_input=np.zeros((3, 2), np.float32))
                 records.append(dict(episode_id=i, file=name, scenario={"split": "train"}, steps=3, partition=partition))
             manifest = path / "manifest.json"
-            manifest.write_text(json.dumps({"game_revision": REVISION, "episodes": records}))
-            sets = load_dataset(path)
+            manifest.write_text(json.dumps({"game_revision": REVISION, "input_mode": "gamepad", "episodes": records}))
+            sets = load_dataset(path, "gamepad")
             self.assertTrue((sets["train"][0] == 0).all() and (sets["holdout"][0] == 1).all())
             records[-1]["episode_id"] = 0
-            manifest.write_text(json.dumps({"game_revision": REVISION, "episodes": records}))
+            manifest.write_text(json.dumps({"game_revision": REVISION, "input_mode": "gamepad", "episodes": records}))
             with self.assertRaises(ValueError):
-                load_dataset(path)
+                load_dataset(path, "gamepad")
 

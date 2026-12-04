@@ -47,7 +47,10 @@ def read_run(path):
     path = Path(path)
     if json.loads((path / "environment.json").read_text())["simulation"]["revision"] != REVISION:
         raise ValueError(f"Run {path} belongs to a different Peak Racing release")
-    return json.loads((path / "experiment.json").read_text())
+    spec = json.loads((path / "experiment.json").read_text())
+    if spec["cfg"].get("input_mode") not in ("keyboard", "gamepad"):
+        raise ValueError("This run predates player inputs. Start a new player-input run.")
+    return spec
 
 
 def save_json(path, data):
@@ -56,11 +59,36 @@ def save_json(path, data):
     os.replace(tmp, path)
 
 
-def initialize(path, cfg, project, method, seed, data, pilot=False, branch=None, parent=None):
+def demonstration_id(path, input_mode):
+    manifest = (Path(path) / "manifest.json").read_bytes()
+    if json.loads(manifest).get("input_mode") != input_mode:
+        raise ValueError("Collect demonstrations for the selected input device")
+    return hashlib.sha256(manifest).hexdigest()
+
+
+def check_bc_source(path, spec):
+    if not (path / "complete.json").is_file() or not (path / "checkpoints/selected.zip").is_file():
+        raise ValueError(f"M2 requires a completed M0 run: {path}")
+    bc = read_run(path)
+    if (bc["method"] != "m0_bc" or bc["seed"] != spec["seed"]
+            or bc["cfg"]["input_mode"] != spec["cfg"]["input_mode"] or bc["dataset_id"] != spec["dataset_id"]):
+        raise ValueError(f"M2 needs the same device, seed and demonstrations as M0: {path}")
+
+
+def initialize(path, cfg, project, method, seed, data, pilot=False, branch=None, parent=None,
+               *, batch_id=None, bc_run=None, dataset_id=None):
     spec = dict(cfg=cfg, project=str(Path(project).resolve()), method=method, seed=seed, data=str(Path(data).resolve()),
                 pilot=pilot, branch=branch, parent=str(parent.resolve()) if parent else None)
+    if batch_id is not None:
+        spec["batch_id"] = batch_id
+    if bc_run is not None:
+        spec["bc_run"] = str(Path(bc_run).resolve())
     if method in ("m0_bc", "m2_bc_ppo"):
-        spec["dataset_id"] = hashlib.sha256((Path(data) / "manifest.json").read_bytes()).hexdigest()
+        spec["dataset_id"] = demonstration_id(data, cfg["input_mode"])
+        if dataset_id is not None and spec["dataset_id"] != dataset_id:
+            raise ValueError("The demonstration manifest changed since the batch was created")
+        if bc_run is not None:
+            check_bc_source(Path(bc_run), spec)
     simulator = read_simulation(project)
     path.mkdir(parents=True, exist_ok=False)
     (path / "checkpoints").mkdir()
@@ -69,6 +97,16 @@ def initialize(path, cfg, project, method, seed, data, pilot=False, branch=None,
               simulation=simulator,
               dependencies={name: version(name) for name in ("torch", "stable-baselines3", "gymnasium", "numpy")}))
     return spec
+
+
+def export_run(run, output, name="selected"):
+    spec = read_run(run)
+    model = cast(TrainedPPO, PPO.load(run / "checkpoints" / f"{name}.zip", device="cpu"))
+    capability = {}
+    if name == "selected":
+        report = run / "evaluation" / f"validation_{model.selected_at:05d}.json"
+        capability = json.loads(report.read_text())["results"]
+    export_actor(model.policy, spec["method"], output, capability, batch_id=spec.get("batch_id"))
 
 
 def mark_rng(model: TrainedPPO):
@@ -186,7 +224,7 @@ def check_data(spec):
 
 def train_bc(run, spec, device, resume):
     cfg = spec["cfg"]
-    data = load_dataset(check_data(spec))
+    data = load_dataset(check_data(spec), cfg["input_mode"])
     x, y = [torch.from_numpy(a) for a in data["train"]]
     vx, vy = [torch.from_numpy(a) for a in data["holdout"]]
     with RacingEnv(cfg, spec["project"]) as env:
@@ -216,9 +254,12 @@ def train_bc(run, spec, device, resume):
             model.epoch += 1
             model.policy.set_training_mode(False)
             with torch.no_grad():
-                squared = sum(float((model.policy._predict(bx.to(device), deterministic=True).clamp(-1, 1)
-                                     - by.to(device)).square().sum())
-                              for bx, by in zip(vx.split(cfg["bc_batch"]), vy.split(cfg["bc_batch"]), strict=True))
+                squared = 0.
+                for bx, by in zip(vx.split(cfg["bc_batch"]), vy.split(cfg["bc_batch"]), strict=True):
+                    prediction = model.policy._predict(bx.to(device), deterministic=True)
+                    if not env.keyboard:
+                        prediction = prediction.clamp(-1, 1)
+                    squared += float((prediction - by.to(device)).square().sum())
             show_progress(model.epoch, cfg["bc_epochs"], "验证")
             improved = assess(run, spec, model, model.epoch)
             model.bad_epochs = 0 if improved else model.bad_epochs + 1
@@ -298,9 +339,8 @@ def train_ppo(run, spec, device, resume):
         else:
             model = cast(TrainedPPO, new_ppo(env, cfg, spec["seed"], device, method))
             if method == "m2_bc_ppo":
-                bc = run.parent.parent / "m0_bc" / run.name
-                if not (bc / "complete.json").is_file() or read_run(bc)["dataset_id"] != spec["dataset_id"]:
-                    raise ValueError("M2 requires the completed same-seed M0 and its demonstration dataset")
+                bc = Path(spec["bc_run"]) if "bc_run" in spec else run.parent.parent / "m0_bc" / run.name
+                check_bc_source(bc, spec)
                 copy_actor(PPO.load(bc / "checkpoints/selected.zip", device=device).policy, model.policy)
         if not resume:
             model.best_score = None

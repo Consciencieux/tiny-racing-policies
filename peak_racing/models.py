@@ -7,6 +7,7 @@ import tempfile
 import numpy as np
 import torch
 from torch import nn
+from gymnasium import spaces
 from stable_baselines3 import PPO
 
 from .prepare import REVISION, SIM
@@ -34,6 +35,10 @@ def new_ppo(env, cfg, seed, device, method):
             raise TypeError("M3 residual action head must be a linear layer with bias")
         nn.init.zeros_(layer.weight)
         nn.init.zeros_(layer.bias)
+        if isinstance(model.action_space, spaces.MultiDiscrete):
+            # Index 1 means "keep expert input" for each residual axis.
+            with torch.no_grad():
+                layer.bias.view(2, 3)[:, 1] = 0.1
     return model
 
 
@@ -45,11 +50,15 @@ def copy_actor(source, dest):
 class Actor(nn.Module):
     def __init__(self, policy):
         super().__init__()
+        self.keyboard = isinstance(policy.action_space, spaces.MultiDiscrete)
         self.hidden = policy.mlp_extractor.policy_net
         self.output = policy.action_net
 
     def forward(self, observation):
-        return self.output(self.hidden(observation)).clamp(-1., 1.)
+        output = self.output(self.hidden(observation))
+        if self.keyboard:
+            return (output.reshape(-1, 2, 3).argmax(dim=2) - 1).to(output.dtype)
+        return output.clamp(-1., 1.)
 
 
 class FrozenActor:
@@ -60,6 +69,9 @@ class FrozenActor:
         if metadata.get("game_revision") != REVISION:
             raise ValueError(f"Model {path} belongs to a different Peak Racing release")
         self.control = metadata["control"]
+        self.input_mode = metadata.get("input_mode")
+        if self.input_mode not in ("keyboard", "gamepad"):
+            raise ValueError(f"Model {path} has no player input device")
         if json.loads((path / "observation.json").read_text()) != CONTRACT:
             raise ValueError(f"Observation contract differs in {path}")
         options = ort.SessionOptions()
@@ -77,10 +89,14 @@ class FrozenActor:
         low, high = float(out.min()), float(out.max())
         if not math.isfinite(low) or not math.isfinite(high) or max(abs(low), abs(high)) > 1:
             raise ValueError(f"Invalid action from {self.path}")
+        if self.input_mode == "keyboard":
+            if not np.array_equal(out, np.rint(out)):
+                raise ValueError("Keyboard model emitted a fractional key")
+            return out.astype(np.int64) + 1
         return out
 
 
-def export_actor(policy, method, destination, capability=None):
+def export_actor(policy, method, destination, capability=None, *, batch_id=None):
     from copy import deepcopy
     destination = Path(destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -99,10 +115,13 @@ def export_actor(policy, method, destination, capability=None):
                               output_names=["action"], dynamic_shapes=({0: torch.export.Dim("batch")},),
                               opset_version=18, dynamo=True, external_data=False, verbose=False)
             reference = actor(x).numpy()
-        metadata = dict(game_revision=REVISION, method=method, control="residual" if residual else "policy", input_dim=size, action_dim=2,
+        metadata = dict(game_revision=REVISION, input_mode="keyboard" if actor.keyboard else "gamepad", method=method, control="residual" if residual else "policy", input_dim=size, action_dim=2,
                         decision_hz=CONTRACT["physics_hz"] / CONTRACT["action_repeat"],
-                        residual_scale=CONTRACT["residual_scale"] if residual else None,
+                        residual_scale=([1, 1] if actor.keyboard else CONTRACT["residual_scale"]) if residual else None,
                         base_driver="Peak Racing ComputerDriver / normal / forward only" if residual else None)
+        if batch_id is not None:
+            metadata["batch_id"] = batch_id
+            metadata["name"] = f"{batch_id}_{metadata['input_mode']}"
         (package / "model.json").write_text(json.dumps(metadata, indent=2))
         (package / "capability.json").write_text(json.dumps(capability or {}, indent=2))
         shutil.copy2(SIM / "observation.json", package)
@@ -116,6 +135,9 @@ def verify_export(path):
     actor = FrozenActor(path)
     with np.load(path / "reference.npz", allow_pickle=False) as oracle:
         for count in (1, 8):
-            np.testing.assert_allclose(actor(oracle["observation"][:count]), oracle["action"][:count],
+            actions = actor(oracle["observation"][:count])
+            if actor.input_mode == "keyboard":
+                actions = actions - 1
+            np.testing.assert_allclose(actions, oracle["action"][:count],
                                        atol=1e-5, rtol=1e-5)
 

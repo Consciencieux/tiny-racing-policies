@@ -1,3 +1,4 @@
+input_mode = "gamepad"
 env_seed = 743981
 envs = 4
 rollout = 4096
