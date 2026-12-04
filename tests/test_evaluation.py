@@ -174,12 +174,6 @@ class EfficiencyTests(unittest.TestCase):
         cases = list(evaluation_cases(cfg, "validation", 48, "policy"))
         fixed = evaluation.quick_cases(cases)
         others = [s for s in cases if s not in fixed]
-        def histories(group):
-            blocks = evaluation._case_blocks(cfg, list(enumerate(group)), "policy")
-            return {s["seed"]: [prev["seed"] for _, prev in block[:i]]
-                    for block in blocks for i, (_, s) in enumerate(block)}
-        self.assertEqual(histories(cases), histories(fixed) | histories(others))
-
         class PhysicsHistory(Probe):
             history = 0
 

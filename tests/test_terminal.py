@@ -19,9 +19,8 @@ class Tty(io.StringIO):
 class TerminalTests(unittest.TestCase):
     def test_four_status_rows_keep_counts_when_resized(self):
         keys = [f"{obs}/{mode}" for obs in ("state", "vision") for mode in ("keyboard", "gamepad")]
-        dashboard = Dashboard(keys)
         with redirect_stdout(io.StringIO()):
-            dashboard.output = Console(file=io.StringIO())
+            dashboard = Dashboard(keys)
             with dashboard.display() as receive:
                 for key in keys:
                     receive(Event(key, "status", "完整验证", 47, 48))
