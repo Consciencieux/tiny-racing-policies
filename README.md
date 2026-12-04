@@ -1,6 +1,6 @@
 # Tiny Racing Policies
 
-用 Peak Racing 的 Road GT、赛道碰撞和计圈规则训练本地车手。每个环境有一辆学习车，Godot 以 120 Hz 推进物理，策略每四个物理步决定一次转向和油门或制动。一次动作持续期间若比赛结束，环境立即返回终止帧。
+本仓库是 [Peak Racing](https://github.com/Consciencieux/Peak-Racing) 的本地 AI 车手训练代码仓库。
 
 | 训练方法 | 输入 | 初始化与动作 |
 | --- | --- | --- |
@@ -9,17 +9,11 @@
 | `m2_bc_ppo` | 256 维 | 从同种子 M0 复制动作网络，重新初始化价值网络、探索方差和优化器 |
 | `m3_residual_ppo` | 264 维 | 读取所选设备的 T0 输入并修正转向与踏板，初始确定性输出保持专家建议 |
 
-## 玩家输入
-
-键盘和手柄从第一个回合起分别训练。游戏发布版中的玩家输入代码在每个物理帧把按键或摇杆、踏板强度转换为车辆指令。模型每四帧更新一次输入。键盘选择左、松开、右以及刹车、松开、油门。手柄使用连续转向和有符号踏板强度。手柄值表示完成键位绑定与死区处理后的玩家操作强度，半油门产生 0.25 的油门指令。两种设备均使用玩家的自动挡刹车与倒车逻辑。训练场景使用车辆辅助，不叠加菜单中的弯前自动刹车。
-
-示范保存实际送入玩家接口的输入。键盘示范让传统车手根据当前转向选择按键，手柄示范将目标油门还原成踏板强度。M3 的手柄残差范围为转向 0.35、踏板 0.50，键盘残差在每个轴上选减少一档、保持或增加一档。训练、示范、评估和历史对手按输入设备匹配。旧版直接车辆指令的运行记录保留在原目录。
-
-导出包的 `model.json` 记录 `input_mode`。键盘 ONNX 的两列输出都是 -1、0、1，手柄输出为连续值。游戏接入时按该字段选择按键或手柄路径，键盘按住期间每个物理帧更新转向。残差模型还需要同帧专家建议。
+键盘和手柄从第一个回合起分开训练。示范、训练、评估和历史对手都按输入设备匹配。
 
 ## 准备环境
 
-训练基于 Peak Racing **v0.1.0**（`766674bf53ca46adeb944fc57acec41b3004532e`）。需要 Git、uv、Python 3.12 或 3.13、Godot 4.7.2 .NET 和 .NET SDK 11.0.100。把游戏源码克隆到相邻目录，或在已有克隆中执行 `git fetch --tags`。若 Godot 未加入 PATH，用环境变量 `GODOT_BIN` 指定 .NET 版编辑器的可执行文件。
+需要 Git、uv、Python 3.12 或 3.13、Godot 4.7.2 .NET 和 .NET SDK 11.0.100。把游戏源码克隆到相邻目录，或在已有克隆中执行 `git fetch --tags`。若 Godot 未加入 PATH，用环境变量 `GODOT_BIN` 指定 .NET 版编辑器的可执行文件。
 
 在 NVIDIA 训练机上，Python 调用 PyTorch 完成行为克隆及 PPO 的网络计算，Godot 在 CPU 上运行每辆车的物理与赛道规则。Windows x64 的锁文件选择 PyTorch 官方 CUDA 13.0 构建，需要兼容的 NVIDIA 驱动。下列命令在训练仓库根目录运行，最后一行检查显卡、策略前向计算与模拟器采样。[PyTorch 安装说明](https://pytorch.org/get-started/locally/)
 
@@ -126,7 +120,7 @@ uv run python -m peak_racing verify-export --model models/m2_seed11
 uv run python -m peak_racing evaluate --model models/m2_seed11 --split test --output runs/test.json
 ```
 
-模型包包含动作网络、观测字段与尺度、方法说明、相应的验证摘要和用于复查的输入输出样本。ONNX 输入为 `float32[batch, 256]` 或 `float32[batch, 264]`，输出为 `float32[batch, 2]`。M3 输出的两个值需与同一决策帧的 T0 基础动作合成。完整字段定义见 [observation.json](simulator/observation.json)。
+模型包包含动作网络、观测字段与尺度、方法说明、相应的验证摘要和用于复查的输入输出样本。ONNX 输入为 `float32[batch, 256]` 或 `float32[batch, 264]`，输出为 `float32[batch, 2]`。M3 输出的两个值需与同一决策帧的 T0 基础动作合成。完整字段定义见 [observation.json](simulator/observation.json)。游戏导入的是训练批次里的 `model/` 文件夹。
 
 ## 上游源码
 
