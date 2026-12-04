@@ -2,6 +2,8 @@
 
 本仓库是 [Peak Racing](https://github.com/Consciencieux/Peak-Racing) 的本地 AI 车手训练代码仓库。
 
+开发文档见[开发约定](AGENTS.md)、[仓库结构](docs/STRUCTURE.md)和[训练架构](docs/ARCHITECTURE.md)。
+
 | 训练方法 | 输入 | 初始化与动作 |
 | --- | --- | --- |
 | `m0_bc` | 256 维或画面 | 从正常风格 T0 的实际转向和踏板请求学习 |
@@ -181,7 +183,7 @@ uv run python -m peak_racing verify-export --model models/m2_seed11/m2_seed11_st
 uv run python -m peak_racing evaluate --model models/m2_seed11/m2_seed11_state_gamepad --split test --output runs/test.json
 ```
 
-模型包包含动作网络、观测字段与尺度、方法说明、相应的验证摘要和用于复查的输入输出样本。ONNX 输入为 `float32[batch, 256]` 或 `float32[batch, 264]`，输出为 `float32[batch, 2]`。M3 输出的两个值需与同一决策帧的 T0 基础动作合成。完整字段定义见 [observation.json](simulator/observation.json)。游戏导入的是 `models/` 中对应的车手文件夹。
+模型包包含动作网络、观测定义、方法说明、验证摘要和用于复查的输入输出样本。数值模型的 ONNX 输入为 `float32[batch, 256]` 或 `float32[batch, 264]`，纯视觉模型为 `float32[batch, 12, 90, 160]`。输出均为 `float32[batch, 2]`。M3 输出的两个值需与同一决策帧的 T0 基础动作合成。游戏导入的是 `models/` 中对应的车手文件夹。[数值观测](simulator/observation.json) · [视觉帧格式](simulator/vision.json)
 
 ## 上游源码
 

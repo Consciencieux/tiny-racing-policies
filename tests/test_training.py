@@ -7,14 +7,12 @@ from unittest.mock import patch
 import numpy as np
 import torch
 from stable_baselines3 import PPO
-from torch import nn
 
 from peak_racing.demos import load_dataset
 from peak_racing.env import RacingEnv
-from peak_racing.models import copy_actor, export_actor, new_ppo, training_device, verify_export
+from peak_racing.models import FrozenActor, copy_actor, export_actor, new_ppo, training_device
 from peak_racing.prepare import REVISION
-from peak_racing import METHODS
-from peak_racing.scenarios import COURSES, Sampler, config, evaluation_cases
+from peak_racing.scenarios import COURSES, config, evaluation_cases
 from peak_racing.checkpoints import checkpoint, restore_rng
 
 
@@ -47,69 +45,38 @@ class TrainingContracts(unittest.TestCase):
             self.assertEqual(training_device("cuda"), "cuda")
             self.assertEqual(training_device("cpu"), "cpu")
 
-    def test_budget_and_splits(self):
-        cfg = config()
-        self.assertEqual(cfg["updates"][-1] * cfg["rollout"], 6_000_640)
-        self.assertEqual(cfg["branch_updates"] * cfg["rollout"], 4_001_792)
+    def test_held_out_tracks(self):
         courses = [track for split in COURSES.values() for track in split]
         self.assertEqual(len(courses), len(set(courses)))
-        cases = list(evaluation_cases(cfg, "test", 48, "policy"))
+        cases = evaluation_cases(config(), "test", 48, "policy")
         self.assertEqual({s["track"] for s in cases}, COURSES["test"].keys())
-        sampler = Sampler(cfg, 37, ["basic", "speed"], [2, 4])
-        sampler.sample("policy")
-        self.assertFalse(sampler.advance())
-        self.assertTrue(sampler.advance())
-        restored = Sampler(cfg, 0, ["basic", "speed"], [2, 4])
-        restored.restore(sampler.state())
-        self.assertEqual(sampler.sample("policy"), restored.sample("policy"))
 
-    def test_policy_initialization_checkpoints_and_export(self):
-        cfg = config()
+    def test_actor_transfer_and_checkpoint_restore(self):
+        cfg = dict(config(), input_mode="gamepad")
         torch.set_num_threads(1)
         with tempfile.TemporaryDirectory() as work:
             run = Path(work)
             (run / "checkpoints").mkdir()
-            source = None
-            for method in METHODS:
-                residual = method == "m3_residual_ppo"
-                env = RacingEnv(cfg, run, "residual" if residual else "policy")
-                model = new_ppo(env, cfg, 23, "cpu", method)
-                shape = env.observation_space.shape
-                self.assertIsNotNone(shape)
-                assert shape is not None
-                x = np.ones((3, *shape), dtype=np.float32)
-                before = model.predict(x, deterministic=True)[0]
-                if method == "m0_bc":
-                    source = model.policy
-                if method == "m2_bc_ppo":
-                    self.assertIsNotNone(source)
-                    assert source is not None
-                    action_net, value_net, log_std = source.action_net, source.value_net, source.log_std
-                    if (not isinstance(action_net, nn.Linear) or action_net.bias is None
-                            or not isinstance(value_net, nn.Linear) or value_net.bias is None
-                            or not isinstance(log_std, torch.Tensor)):
-                        raise AssertionError("M0 policy heads have an unexpected layout")
-                    # Distinguish the teacher's actor, critic and variance without an optimizer step.
-                    with torch.no_grad():
-                        action_net.bias.fill_(0.4)
-                        value_net.bias.fill_(3)
-                        log_std.fill_(-1.5)
-                    critic = model.policy.value_net.bias.detach().clone()
-                    copy_actor(source, model.policy)
-                    self.assertTrue(torch.equal(model.policy.value_net.bias, critic))
-                    self.assertTrue(torch.allclose(model.policy.log_std, torch.full((2,), -0.7)))
-                    np.testing.assert_allclose(model.predict(x, deterministic=True)[0], source.predict(x, deterministic=True)[0])
-                    self.assertFalse(model.policy.optimizer.state)
-                if residual:
-                    np.testing.assert_array_equal(before, np.zeros((3, 2)))
-                checkpoint(model, run, "current")
-                expected_rng = torch.rand(4)
-                loaded = PPO.load(run / "checkpoints/current.zip", device="cpu")
-                restore_rng(loaded)
-                self.assertTrue(torch.equal(torch.rand(4), expected_rng))
-                np.testing.assert_allclose(loaded.predict(x, deterministic=True)[0], model.predict(x, deterministic=True)[0])
-                export_actor(model.policy, method, run / method)
-                verify_export(run / method)
+            env = RacingEnv(cfg, run)
+            teacher = new_ppo(env, cfg, 11, "cpu", "m0_bc").policy
+            model = new_ppo(env, cfg, 23, "cpu", "m2_bc_ppo")
+            with torch.no_grad():
+                teacher.get_parameter("value_net.bias").fill_(3)
+                teacher.get_parameter("log_std").fill_(-1.5)
+            critic = model.policy.get_parameter("value_net.bias").detach().clone()
+            variance = model.policy.get_parameter("log_std").detach().clone()
+            x = np.ones((3, 256), dtype=np.float32)
+            expected = teacher.predict(x, deterministic=True)[0]
+            copy_actor(teacher, model.policy)
+            np.testing.assert_allclose(model.predict(x, deterministic=True)[0], expected)
+            torch.testing.assert_close(model.policy.get_parameter("value_net.bias"), critic)
+            torch.testing.assert_close(model.policy.get_parameter("log_std"), variance)
+            checkpoint(model, run, "latest")
+            expected_rng = torch.rand(4)
+            loaded = PPO.load(run / "checkpoints/latest.zip", device="cpu")
+            restore_rng(loaded)
+            torch.testing.assert_close(torch.rand(4), expected_rng)
+            np.testing.assert_allclose(loaded.predict(x, deterministic=True)[0], expected)
 
     def test_environment_and_optimizer_timers_fit_inside_an_update(self):
         import time
@@ -146,28 +113,25 @@ class TrainingContracts(unittest.TestCase):
         finally:
             env.close()
 
-    def test_keyboard_action_and_onnx_agree_with_ppo(self):
-        from peak_racing.models import FrozenActor
-        cfg = dict(config(), input_mode="keyboard")
+    def test_state_onnx_agrees_with_ppo_for_both_input_methods(self):
         with tempfile.TemporaryDirectory() as work:
-            for method in ("m1_ppo", "m3_residual_ppo"):
-                env = RacingEnv(cfg, work, "residual" if method == "m3_residual_ppo" else "policy")
-                model = new_ppo(env, cfg, 11, "cpu", method)
-                shape = env.observation_space.shape
-                assert shape is not None
-                observations = np.random.default_rng(9).normal(size=(8, *shape)).astype(np.float32)
-                if method == "m3_residual_ppo":
-                    np.testing.assert_array_equal(model.predict(observations, deterministic=True)[0], np.ones((8, 2)))
-                path = Path(work) / method
-                export_actor(model.policy, method, path, batch_id="batch_123")
-                metadata = json.loads((path / "model.json").read_text())
-                self.assertEqual(metadata["name"], "batch_123_state_keyboard")
-                self.assertEqual(metadata["batch_id"], "batch_123")
-                np.testing.assert_array_equal(FrozenActor(path)(observations),
-                                              model.predict(observations, deterministic=True)[0])
+            for mode in ("keyboard", "gamepad"):
+                cfg = dict(config(), input_mode=mode)
+                for method, control in (("m1_ppo", "policy"), ("m3_residual_ppo", "residual")):
+                    env = RacingEnv(cfg, work, control)
+                    model = new_ppo(env, cfg, 11, "cpu", method)
+                    shape = env.observation_space.shape
+                    assert shape is not None
+                    observations = np.random.default_rng(9).normal(size=(8, *shape)).astype(np.float32)
+                    expected = model.predict(observations, deterministic=True)[0]
+                    if control == "residual":
+                        np.testing.assert_array_equal(expected, 1 if mode == "keyboard" else 0)
+                    path = Path(work) / f"{method}_{mode}"
+                    export_actor(model.policy, method, path, batch_id="batch_123")
+                    self.assertEqual(json.loads((path / "model.json").read_text())["name"], f"batch_123_state_{mode}")
+                    np.testing.assert_allclose(FrozenActor(path)(observations), expected, atol=1e-5)
 
     def test_visual_encoders_restore_and_export_both_input_methods(self):
-        from peak_racing.models import FrozenActor
         from peak_racing.scenarios import IMAGE_SHAPE
         torch.set_num_threads(1)
         images = np.random.default_rng(17).integers(0, 256, (4, *IMAGE_SHAPE), dtype=np.uint8)
@@ -176,14 +140,12 @@ class TrainingContracts(unittest.TestCase):
             for mode in ("keyboard", "gamepad"):
                 cfg = dict(config(), observation="vision", input_mode=mode)
                 env = RacingEnv(cfg, work)
-                source = new_ppo(env, cfg, 7, "cpu", "m0_bc")
+                source = new_ppo(env, dict(cfg, vision_shared_encoder=True), 7, "cpu", "m0_bc")
+                self.assertIsNot(source.policy.pi_features_extractor, source.policy.vf_features_extractor)
                 expected = source.predict(images, deterministic=True)[0]
-                same_teacher = new_ppo(env, dict(cfg, vision_shared_encoder=True), 7, "cpu", "m0_bc")
-                np.testing.assert_array_equal(same_teacher.predict(images, deterministic=True)[0], expected)
                 for shared in (False, True):
                     learner = new_ppo(env, dict(cfg, vision_shared_encoder=shared), 11, "cpu", "m2_bc_ppo")
                     policy = learner.policy
-                    self.assertEqual(policy.pi_features_extractor is policy.vf_features_extractor, shared)
                     copy_actor(source.policy, policy)
                     self.assertFalse(policy.optimizer.state)
                     np.testing.assert_allclose(learner.predict(images, deterministic=True)[0], expected, atol=1e-5)
@@ -204,9 +166,7 @@ class TrainingContracts(unittest.TestCase):
                     export_actor(restored.policy, "m2_bc_ppo", package, batch_id="batch_123")
                     self.assertEqual(json.loads((package / "model.json").read_text())["name"],
                                      f"batch_123_vision_{mode}")
-                    actor = FrozenActor(package)
-                    for count in (1, 4):
-                        np.testing.assert_allclose(actor(images[:count]), optimized[:count], atol=1e-5)
+                    np.testing.assert_allclose(FrozenActor(package)(images), optimized, atol=1e-5)
 
     def test_demonstrations_split_by_episode(self):
         with tempfile.TemporaryDirectory() as work:

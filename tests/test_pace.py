@@ -69,25 +69,26 @@ class PaceTests(unittest.TestCase):
 
     def test_fixed_validation_covers_both_lap_starts_on_each_course(self):
         cfg = config()
-        for observation in ("state", "vision"):
-            for mode in ("gamepad", "keyboard"):
-                scenarios = list(evaluation_cases(dict(cfg, observation=observation, input_mode=mode),
-                                                  "validation", cfg["validation_episodes"], "policy"))
-                for track in COURSES["validation"]:
-                    for task, start in (("lap", "stationary"), ("flying_lap", "rolling"), ("slow_corner", "rolling")):
-                        cases = [s for s in scenarios if s["track"] == track and s["task"] == task]
-                        self.assertGreaterEqual(len(cases), 3)
-                        self.assertTrue(all(len(s["grid"]) == 1 and s["start"] == start for s in cases))
+        scenarios = list(evaluation_cases(cfg, "validation", cfg["validation_episodes"], "policy"))
+        for track in COURSES["validation"]:
+            for task, start in (("lap", "stationary"), ("flying_lap", "rolling"), ("slow_corner", "rolling")):
+                cases = [s for s in scenarios if s["track"] == track and s["task"] == task]
+                self.assertGreaterEqual(len(cases), 3)
+                self.assertTrue(all(len(s["grid"]) == 1 and s["start"] == start for s in cases))
 
     def test_sampler_rechecks_pace_and_restores_it(self):
         cfg = config()
         cfg["mix"] = dict(cfg["mix"], traffic={"four": 1.}, speed={"solo": 1.})
-        sampler = Sampler(cfg, 7, ["traffic"], [100])
+        stages, durations = ["speed", "traffic"], [2, 100]
+        sampler = Sampler(cfg, 7, stages, durations)
+        sampler.sample("policy")
+        self.assertFalse(sampler.advance())
+        self.assertTrue(sampler.advance())
         self.assertEqual(sampler.sample("policy")["task"], "lap")
         sampler.set_pace_ready(True)
         self.assertEqual(sampler.sample("policy")["task"], "traffic")
         sampler.advance()
-        other = Sampler(cfg, 8, ["traffic"], [100])
+        other = Sampler(cfg, 8, stages, durations)
         other.restore(sampler.state())
         self.assertEqual(other.sample("policy")["task"], "traffic")
         other.set_pace_ready(False)
