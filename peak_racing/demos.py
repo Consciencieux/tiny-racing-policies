@@ -29,7 +29,7 @@ def collect(cfg, project, output, target):
             while frames < target or len(records) < 2:
                 obs, _ = env.reset()
                 observations, actions = [], []
-                stage = f"采集示范 · 第 {len(records) + 1} 回合"
+                stage = f"采集示范，第 {len(records) + 1} 回合"
                 while True:
                     observations.append(obs[-3:].copy() if vision else obs)
                     obs, _, terminated, truncated, info = env.step(env.neutral_action)
@@ -38,7 +38,7 @@ def collect(cfg, project, output, target):
                     if count <= target:
                         console.progress(count, target, stage)
                     elif count == target + 1:
-                        console.status("采集示范 · 跑完当前回合")
+                        console.status("采集示范，跑完当前回合")
                     if terminated or truncated:
                         break
                 idx = len(records)

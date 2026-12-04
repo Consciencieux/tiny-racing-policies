@@ -107,12 +107,12 @@ def start(args):
     project = Path(args.project or DEFAULT_PROJECT)
     if not (project / "simulation.json").exists():
         prepare(find_peak_racing(), project)
-    print(f"{panel.choice_text('observation', args.observation)} · {panel.TEXTS[args.input_mode]} · {args.device}")
+    print(f"{panel.choice_text('observation', args.observation)}，{panel.TEXTS[args.input_mode]}，计算设备 {args.device}")
     if args.check:
         for obs in ("state", "vision") if args.observation == "both" else (args.observation,):
             for mode in input_modes(args.input_mode):
                 print(f"检查模拟器：{panel.TEXTS[obs]} / {panel.TEXTS[mode]}")
                 check.check(dict(cfg, observation=obs, input_mode=mode, envs=cfg["envs"][obs]), project, args.device)
     else:
-        print(f"{panel.TEXTS[args.method]} · {'试训' if args.pilot else '正式训练'}")
+        print(f"{panel.TEXTS[args.method]}，{'试训' if args.pilot else '正式训练'}")
         launch_batch(args, cfg, project)

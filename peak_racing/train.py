@@ -145,7 +145,7 @@ def train_bc(run, spec, device, resume):
             checkpoint(model, run, "latest")
         elapsed_before = getattr(model, "active_seconds", 0.) if resume else 0.
         while model.epoch < cfg["bc_epochs"] and model.bad_epochs < cfg["bc_patience"]:
-            stage = f"行为克隆 {model.epoch + 1}/{cfg['bc_epochs']} 轮 · 示范批次"
+            stage = f"行为克隆 {model.epoch + 1}/{cfg['bc_epochs']} 轮，示范批次"
             console.progress(0, len(training), stage)
             model.policy.set_training_mode(True)
             start = time.perf_counter()
@@ -219,7 +219,7 @@ class TimedVector(VecEnvWrapper):
 class RolloutStats(BaseCallback):
     def __init__(self, current, goal, budget):
         super().__init__()
-        self.stage = f"PPO {current}/{goal} · 采样决策"
+        self.stage = f"PPO {current}/{goal}，采样决策"
         self.budget = budget
         self.parts = np.zeros(7)
         self.physics_steps = self.saturated = 0
@@ -352,7 +352,7 @@ def learn_rollout(run, env, model, current, goal, batch, lr):
             saturation=stats.saturated / batch,
             **dict(zip(("progress", "time", "offtrack", "contact", "action_change", "completion", "failure"),
                        stats.parts, strict=True))))
-    console.status(f"PPO {current}/{goal} 轮策略已更新 · {model.num_timesteps} 决策 · {seconds:.1f} 秒")
+    console.status(f"PPO {current}/{goal} 轮策略已更新，累计 {model.num_timesteps} 决策，用时 {seconds:.1f} 秒")
 
 
 def train_ppo(run, spec, device, resume):

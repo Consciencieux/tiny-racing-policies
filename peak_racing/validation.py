@@ -135,7 +135,7 @@ def _assess(run, spec, model: TrainedPPO, update, kind, stack):
     folder = run / "evaluation"
     def report(label, reused=0):
         def progress(done, total):
-            console.progress(reused + done, reused + total, f"第 {update} 轮 · {label}")
+            console.progress(reused + done, reused + total, f"第 {update} 轮，{label}")
         return progress
 
     straight_start = time.perf_counter()

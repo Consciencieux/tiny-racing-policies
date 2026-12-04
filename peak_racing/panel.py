@@ -103,7 +103,7 @@ def keep_valid(selected):
 
 def draw(selected, devices, current):
     rows = rows_for(selected, devices)
-    lines = ["", "  Peak Racing · 车手训练", ""]
+    lines = ["", "  Peak Racing：车手训练", ""]
     for index, (key, _) in enumerate(rows):
         line = f"  {'>' if index == current else ' '} {LABELS[key]}    {choice_text(key, selected[key])}"
         lines.append(line)
