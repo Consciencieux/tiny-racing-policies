@@ -28,8 +28,33 @@ def godot_binary():
     configured = os.getenv("GODOT_BIN")
     if configured:
         return configured
-    mac = Path("/Applications/Godot_mono.app/Contents/MacOS/Godot")
-    return shutil.which("godot") or (str(mac) if mac.exists() else "godot")
+    found = shutil.which("godot") or shutil.which("godot4")
+    if found:
+        return found
+    candidates = [
+        Path("/Applications/Godot_mono.app/Contents/MacOS/Godot"),
+        Path("/Applications/Godot.app/Contents/MacOS/Godot"),
+        Path(r"D:\Program Files\Godot_v4.7.2-stable_mono_win64\Godot_v4.7.2-stable_mono_win64_console.exe"),
+        Path(r"C:\Program Files\Godot_v4.7.2-stable_mono_win64\Godot_v4.7.2-stable_mono_win64_console.exe"),
+    ]
+    for path in candidates:
+        if path.exists():
+            return str(path)
+    return "godot"
+
+
+def find_peak_racing():
+    configured = os.getenv("PEAK_RACING")
+    candidates = [Path(configured)] if configured else []
+    candidates += [
+        ROOT.parent / "Peak-Racing",
+        ROOT.parent.parent / "Peak-Racing",
+        Path(r"D:\Documents\Development\Peak-Racing"),
+    ]
+    for candidate in candidates:
+        if (candidate / ".git").exists():
+            return candidate
+    raise ValueError("Set PEAK_RACING to a Peak Racing checkout, or clone it next to this repository.")
 
 
 def prepare(source, output):

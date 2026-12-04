@@ -1,0 +1,137 @@
+# 由 uv.lock 导出，不要手改。更新依赖后重新运行：
+#   uv export --locked --no-emit-project --no-hashes --format requirements-txt
+# Windows 训练需要 CUDA 版 torch，它只在 PyTorch 索引里。
+--extra-index-url https://download.pytorch.org/whl/cu130
+cloudpickle==3.1.3
+    # via
+    #   gymnasium
+    #   stable-baselines3
+cuda-bindings==13.5.0 ; sys_platform == 'linux'
+    # via torch
+cuda-pathfinder==1.9.1 ; sys_platform == 'linux'
+    # via cuda-bindings
+cuda-toolkit==13.2.2 ; sys_platform == 'linux'
+    # via torch
+farama-notifications==0.0.6
+    # via gymnasium
+filelock==4.3.2
+    # via
+    #   tiny-racing-policies
+    #   torch
+flatbuffers==25.12.19
+    # via onnxruntime
+fsspec==2026.9.0
+    # via torch
+gymnasium==1.4.0
+    # via
+    #   stable-baselines3
+    #   tiny-racing-policies
+jinja2==3.1.6
+    # via torch
+markupsafe==3.0.4
+    # via jinja2
+ml-dtypes==0.7.0
+    # via
+    #   onnx
+    #   onnx-ir
+    #   onnxscript
+mpmath==1.3.0
+    # via sympy
+networkx==3.7
+    # via torch
+numpy==2.5.5
+    # via
+    #   gymnasium
+    #   ml-dtypes
+    #   onnx
+    #   onnx-ir
+    #   onnxruntime
+    #   onnxscript
+    #   stable-baselines3
+    #   tiny-racing-policies
+nvidia-cublas==13.4.1.3 ; sys_platform == 'linux'
+    # via
+    #   cuda-toolkit
+    #   nvidia-cudnn-cu13
+    #   nvidia-cusolver
+nvidia-cuda-cccl==13.3.5.0.6 ; sys_platform == 'linux'
+    # via nvidia-nvshmem-cu13
+nvidia-cuda-cupti==13.2.86 ; (platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux')
+    # via cuda-toolkit
+nvidia-cuda-nvrtc==13.2.86 ; sys_platform == 'linux'
+    # via
+    #   cuda-toolkit
+    #   nvidia-cublas
+nvidia-cuda-runtime==13.2.86 ; (platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux')
+    # via cuda-toolkit
+nvidia-cudnn-cu13==9.26.0.51 ; sys_platform == 'linux'
+    # via torch
+nvidia-cufft==12.2.0.57 ; (platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux')
+    # via cuda-toolkit
+nvidia-cufile==1.17.1.22 ; (platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux')
+    # via cuda-toolkit
+nvidia-cusolver==12.2.0.11 ; (platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux')
+    # via cuda-toolkit
+nvidia-cusparse==12.7.10.12 ; (platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux')
+    # via
+    #   cuda-toolkit
+    #   nvidia-cusolver
+nvidia-cusparselt-cu13==0.8.1 ; sys_platform == 'linux'
+    # via torch
+nvidia-nccl-cu13==2.30.7 ; sys_platform == 'linux'
+    # via torch
+nvidia-nvjitlink==13.5.37 ; (platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux')
+    # via
+    #   cuda-toolkit
+    #   nvidia-cufft
+    #   nvidia-cusolver
+    #   nvidia-cusparse
+nvidia-nvshmem-cu13==3.7.2 ; sys_platform == 'linux'
+    # via torch
+nvidia-nvtx==13.2.86 ; (platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux')
+    # via cuda-toolkit
+onnx==1.23.2
+    # via
+    #   onnx-ir
+    #   onnxscript
+    #   tiny-racing-policies
+onnx-ir==1.1.0
+    # via onnxscript
+onnxruntime==1.32.0
+    # via tiny-racing-policies
+onnxscript==0.7.2
+    # via tiny-racing-policies
+packaging==26.4
+    # via
+    #   onnx-ir
+    #   onnxruntime
+    #   onnxscript
+protobuf==7.36.2
+    # via
+    #   onnx
+    #   onnxruntime
+setuptools==84.2.1
+    # via torch
+stable-baselines3==2.9.2
+    # via tiny-racing-policies
+sympy==1.14.0
+    # via
+    #   onnx-ir
+    #   torch
+torch==2.14.1+cu130 ; platform_machine == 'AMD64' and sys_platform == 'win32'
+    # via
+    #   stable-baselines3
+    #   tiny-racing-policies
+torch==2.15.0 ; platform_machine != 'AMD64' or sys_platform != 'win32'
+    # via
+    #   stable-baselines3
+    #   tiny-racing-policies
+triton==3.9.0 ; sys_platform == 'linux'
+    # via torch
+typing-extensions==4.16.0
+    # via
+    #   gymnasium
+    #   onnx
+    #   onnx-ir
+    #   onnxscript
+    #   torch

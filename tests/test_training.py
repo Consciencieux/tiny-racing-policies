@@ -19,11 +19,19 @@ from peak_racing.train import checkpoint, restore_rng
 
 class TrainingContracts(unittest.TestCase):
     def test_device_selection(self):
-        with patch("torch.cuda.is_available", return_value=False):
+        with patch("torch.cuda.is_available", return_value=False), \
+                patch("torch.backends.mps.is_available", return_value=False):
             self.assertEqual(training_device("auto"), "cpu")
             with self.assertRaisesRegex(ValueError, "CUDA is unavailable"):
                 training_device("cuda")
-        with patch("torch.cuda.is_available", return_value=True):
+            with self.assertRaisesRegex(ValueError, "Metal is unavailable"):
+                training_device("mps")
+        with patch("torch.cuda.is_available", return_value=False), \
+                patch("torch.backends.mps.is_available", return_value=True):
+            self.assertEqual(training_device("auto"), "mps")
+            self.assertEqual(training_device("mps"), "mps")
+        with patch("torch.cuda.is_available", return_value=True), \
+                patch("torch.backends.mps.is_available", return_value=False):
             self.assertEqual(training_device("auto"), "cuda")
             self.assertEqual(training_device("cuda"), "cuda")
             self.assertEqual(training_device("cpu"), "cpu")

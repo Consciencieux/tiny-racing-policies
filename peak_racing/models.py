@@ -15,10 +15,14 @@ from .scenarios import CONTRACT, VISION, IMAGE_SHAPE, dimension
 
 
 def training_device(requested):
+    cuda = torch.cuda.is_available()
+    mps = hasattr(torch.backends, "mps") and torch.backends.mps.is_available()
     if requested == "auto":
-        return "cuda" if torch.cuda.is_available() else "cpu"
-    if requested == "cuda" and not torch.cuda.is_available():
+        return "cuda" if cuda else "mps" if mps else "cpu"
+    if requested == "cuda" and not cuda:
         raise ValueError("CUDA is unavailable. Check the NVIDIA driver and the CUDA build of PyTorch.")
+    if requested == "mps" and not mps:
+        raise ValueError("Metal is unavailable. MPS training needs an Apple GPU build of PyTorch.")
     return requested
 
 

@@ -63,7 +63,7 @@ def check(cfg, project, device="cpu"):
                     action, value, log_prob = policy(sample)
                     assert action.device.type == device and all(
                         torch.isfinite(t).all().item() for t in (action, value, log_prob))
-                label = torch.cuda.get_device_name() if device == "cuda" else "CPU"
+                label = {"cuda": torch.cuda.get_device_name(), "mps": "Apple GPU"}.get(device, "CPU")
                 print(f"PyTorch policy forward pass: {device} ({label})")
             assert np.count_nonzero(first[168:252:12]) == len(scenario["grid"]) - 1
             action = np.array([2, 2]) if env.keyboard else np.array([0.25, 1.], dtype=np.float32)
