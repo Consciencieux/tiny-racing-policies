@@ -1,0 +1,274 @@
+using System.Net.Sockets;
+using System.Text;
+using System.Text.Json;
+using Godot;
+using Racing.Core.AI;
+using Racing.Core.Driving;
+using Racing.Core.Racing;
+using Racing.Core.Tracks;
+using Racing.Game.Racing;
+using Racing.Game.Vehicles;
+using static Racing.Game.Tracks.TrackCoordinates;
+
+namespace Racing.Game.Training;
+
+public partial class TrainingEntry : Node3D
+{
+    private TcpClient socket = null!;
+    private StreamReader input = null!;
+    private StreamWriter output = null!;
+    private Node3D? course, grid;
+    private string courseKey = "", task = "";
+    private LoopTrack geometry = null!, track = null!;
+    private bool learnerOutside;
+    private RaceRules rules = null!;
+    private EpisodeScore score = null!;
+    private VehicleHandle[] cars = [];
+    private TrafficCar[] field = [];
+    private ComputerDriver[] drivers = [];
+    private Observation[] encoders = [];
+    private Vector2[] bases = [], actions = [];
+    private string[] controls = [];
+    private int warmup, ticks, laps;
+    private float limit, goal;
+    private bool active, waitingForReset = true;
+    private RouteProgress[] routes = [];
+
+    public override void _Ready()
+    {
+        try
+        {
+            ProcessPhysicsPriority = -100;
+            if (Engine.PhysicsTicksPerSecond != Observation.Hz) throw new InvalidDataException("Expected 120 Hz physics");
+            int port = int.Parse(OS.GetCmdlineUserArgs().Single());
+            socket = new TcpClient("127.0.0.1", port) { NoDelay = true };
+            input = new StreamReader(socket.GetStream(), Encoding.UTF8);
+            output = new StreamWriter(socket.GetStream(), new UTF8Encoding(false)) { AutoFlush = true };
+            Send(new { ready = true, physics_hz = Observation.Hz, repeat = Observation.Repeat });
+        }
+        catch (Exception e) { Fail(e); }
+    }
+
+    private void Send(object reply) => output.WriteLine(JsonSerializer.Serialize(reply));
+
+    private void Fail(Exception e)
+    {
+        GD.PushError(e.ToString());
+        try { if (output != null) Send(new { error = e.Message }); } catch (IOException) { }
+        SetPhysicsProcess(false);
+        GetTree().Quit(1);
+    }
+
+    public override void _PhysicsProcess(double delta)
+    {
+        try
+        {
+            if (Math.Abs(delta - 1.0 / Observation.Hz) > 1e-7) throw new InvalidDataException("Physics timestep changed");
+            if (warmup > 0)
+            {
+                if (--warmup > 0) return;
+                Refresh(establish: true);
+                score = new EpisodeScore(cars[0], task, cars.Length, goal, limit);
+                Reply(reset: true);
+            }
+            else if (active)
+            {
+                var progress = rules.Get(cars[0].Id);
+                int validBefore = progress.ValidLaps;
+                bool alreadyFinished = progress.Finished;
+                rules.Advance(delta);
+                Refresh(establish: false);
+                score.Tick(track, rules, field, validBefore, alreadyFinished, learnerOutside, routes[0], (float)delta);
+                ticks++;
+                if (ticks < Observation.Repeat && score.End.Length == 0) return;
+                active = false;
+                waitingForReset = score.End.Length != 0;
+                Reply(reset: false);
+            }
+
+            string? line = input.ReadLine();
+            if (line == null) { SetPhysicsProcess(false); GetTree().Quit(); return; }
+            using var document = JsonDocument.Parse(line);
+            var cmd = document.RootElement;
+            switch (cmd.GetProperty("op").GetString())
+            {
+                case "reset":
+                    ResetEpisode(cmd.GetProperty("scenario").Clone());
+                    break;
+                case "step" when !waitingForReset:
+                    Apply(cmd.GetProperty("actions"));
+                    break;
+                default: throw new InvalidDataException("Expected a reset or a live episode step");
+            }
+        }
+        catch (Exception e) { Fail(e); }
+    }
+
+    private void ResetEpisode(JsonElement spec)
+    {
+        if (grid != null) { RemoveChild(grid); grid.Free(); }
+        string id = spec.GetProperty("track").GetString()!;
+        string split = spec.GetProperty("split").GetString()!;
+        if (courseKey != split + "/" + id)
+        {
+            if (course != null) { RemoveChild(course); course.Free(); }
+            course = new Node3D();
+            AddChild(course);
+            geometry = TrainingCourse.Load(course, split, id);
+            courseKey = split + "/" + id;
+        }
+        // Rotate the start gate along the same closed geometry for local starts.
+        int origin = (int)(spec.GetProperty("origin").GetDouble() * geometry.Count);
+        task = spec.GetProperty("task").GetString()!;
+        if (task is "pass_bend" or "pass_straight")
+        {
+            // The pass should meet a bend or a straight in the first 80 metres.
+            float Turn(int index)
+            {
+                float distance = geometry.DistanceAt(index);
+                var first = ToGodot(geometry.DirectionAt(distance + 10));
+                var middle = ToGodot(geometry.DirectionAt(distance + 45));
+                var last = ToGodot(geometry.DirectionAt(distance + 80));
+                return first.AngleTo(middle) + middle.AngleTo(last);
+            }
+            var ordered = Enumerable.Range(0, geometry.Count).OrderBy(Turn).ToArray();
+            int span = Math.Max(1, ordered.Length / 5);
+            origin = ordered[(task == "pass_bend" ? ordered.Length - span : 0) + origin % span];
+        }
+        track = geometry.WithStartAt(origin);
+        laps = spec.GetProperty("laps").GetInt32();
+        goal = spec.GetProperty("distance").GetSingle();
+        if (goal <= 0) goal = laps * track.Length;
+        limit = spec.GetProperty("seconds").GetSingle();
+        if (limit <= 0) limit = Math.Max(120, goal / 8);
+        var entries = spec.GetProperty("grid").EnumerateArray().ToArray();
+        var rng = new Random(spec.GetProperty("seed").GetInt32());
+        int n = entries.Length;
+        grid = new Node3D();
+        AddChild(grid);
+        routes = new RouteProgress[n];
+        cars = new VehicleHandle[n]; field = new TrafficCar[n]; drivers = new ComputerDriver[n];
+        bases = new Vector2[n]; actions = new Vector2[n]; encoders = new Observation[n]; controls = new string[n];
+        for (int i = 0; i < n; i++)
+        {
+            var entry = entries[i];
+            float along = entry.GetProperty("along").GetSingle(), lane = entry.GetProperty("lane").GetSingle();
+            var forward = ToGodot(track.DirectionAt(along));
+            var position = ToGodot(track.PointAt(along)) + forward.Cross(Vector3.Up).Normalized() * lane + Vector3.Up * 0.6f;
+            var yaw = entry.GetProperty("yaw").GetSingle();
+            var pose = new Transform3D(Basis.LookingAt(forward, Vector3.Up).Rotated(Vector3.Up, yaw), position);
+            var car = VehicleFactory.Create(grid, $"Car{i}", pose, Colors.White, false);
+            foreach (var child in car.Body.GetChildren().OfType<AudioStreamPlayer3D>()) child.Free();
+            car.SetAssists(true, true, true, true);
+            car.ApplyInput(new DriverCommand(0, 0, 1));
+            car.Body.MaxContactsReported = 16;
+            cars[i] = car;
+            controls[i] = entry.GetProperty("control").GetString()!;
+            var slots = Enumerable.Repeat(-1, 7).ToArray();
+            for (int j = 0, slot = 0; j < n; j++) if (i != j) slots[slot++] = j;
+            rng.Shuffle(slots);
+            encoders[i] = new Observation(car, track, slots);
+        }
+        var limits = cars[0].GetRacingLimits("Road", SpeedController.MaxBrake);
+        float side = ComputerDriver.SideOffset(track, cars[0]);
+        var center = new RacingLine(track, 0, limits);
+        var left = new RacingLine(track, -side, limits);
+        var right = new RacingLine(track, side, limits);
+        for (int i = 0; i < n; i++)
+        {
+            var e = entries[i];
+            drivers[i] = new ComputerDriver(track, center, left, right, limits, e.GetProperty("lane").GetSingle(), manualGears: false)
+            {
+                ForwardOnly = true, Pace = e.GetProperty("pace").GetSingle(),
+                FollowingMargin = e.GetProperty("margin").GetSingle(), LaneRate = e.GetProperty("lane_rate").GetSingle()
+            };
+        }
+        rules = new RaceRules(track, cars.Select(c => c.Id), laps, applyRacePenalties: n > 1);
+        // Hold the grid for the release game's three-second countdown before sampling tyre state.
+        warmup = 3 * Observation.Hz;
+        ticks = 0;
+        active = false;
+        waitingForReset = false;
+    }
+
+    private void Refresh(bool establish)
+    {
+        for (int i = 0; i < cars.Length; i++)
+        {
+            var car = cars[i];
+            var position = ToNumerics(car.Body.GlobalPosition);
+            var projection = track.Project(position, establish ? -1 : field[i].Track.Segment);
+            var contact = car.ReadContact();
+            if (contact == SurfaceContact.Air && Math.Abs(projection.Lateral) > track.Width / 2 + 2)
+                contact = SurfaceContact.Off;
+            bool hitWall = car.TouchesWall();
+            bool outside = contact is SurfaceContact.Pit or SurfaceContact.Off;
+            if (i == 0) learnerOutside = outside;
+            if (establish) rules.EstablishPosition(car.Id, position, projection);
+            else rules.Observe(car.Id, position, projection, 1f / Observation.Hz, contact, hitWall,
+                car.HalfSize.X * 2, car.Body.LinearVelocity.Length());
+            var progress = rules.Get(car.Id);
+            bool legal = !outside && !hitWall;
+            if (establish) routes[i] = new RouteProgress(progress.Distance, car.Body.GlobalPosition, legal);
+            else routes[i].Advance(progress.Distance, car.Body.GlobalPosition, legal, 1f / Observation.Hz);
+            field[i] = TrafficCar.Observe(track, car, projection);
+        }
+    }
+
+    private void Reply(bool reset)
+    {
+        var observations = new Dictionary<int, float[]>();
+        for (int i = 0; i < cars.Length; i++)
+        {
+            if (controls[i] is "expert" or "residual")
+            {
+                var cmd = drivers[i].Drive(track, cars[i], field, i, (float)Observation.Repeat / Observation.Hz,
+                    rules.Get(cars[i].Id).Finished).Clamped();
+                bases[i] = new Vector2(cmd.Steering, cmd.Throttle - cmd.Brake);
+            }
+            if (i != 0 && controls[i] is "expert" or "parked") continue;
+            bool skill = score.Skill;
+            observations[i] = encoders[i].Encode(track, cars, field, i, skill && cars.Length > 1 ? (i == 0 ? 1 : 0) : -1,
+                skill ? 0 : cars.Length == 1 ? -1 : 1, (float)score.TimeLeft(rules.Elapsed),
+                Math.Clamp(1 - routes[i].Travel / goal, 0, 1),
+                routes[i].Behind, actions[i], reset ? 0 : ticks,
+                controls[i] == "residual" ? drivers[i] : null, bases[i]);
+        }
+        var p = rules.Get(cars[0].Id);
+        Send(new { observations, reward = score.Parts.Sum(), terminated = score.End.Length > 0,
+            info = new { physics_steps = reset ? 0 : ticks, end_reason = score.End, success = score.Success,
+                elapsed = rules.Elapsed, rank = rules.PositionOf(cars[0].Id), laps = Math.Max(0, p.LapCount - 1), valid_laps = p.ValidLaps,
+                penalty_seconds = p.PenaltyTime, result_seconds = p.Finished ? p.ResultTime : (double?)null,
+                best_lap = double.IsFinite(p.BestLap) ? p.BestLap : (double?)null, contacts = score.Contacts,
+                major_contacts = score.MajorContacts, legal_metres = score.Metres, offtrack_seconds = score.Offtrack,
+                clean_pass = score.CleanPass, reward_parts = score.Parts,
+                executed_action = new[] { actions[0].X, actions[0].Y } } });
+    }
+
+    private void Apply(JsonElement requested)
+    {
+        var previous = actions[0];
+        for (int i = 0; i < cars.Length; i++)
+        {
+            var action = bases[i];
+            if (controls[i] == "parked") action = new Vector2(0, -1);
+            if (controls[i] is "policy" or "residual")
+            {
+                var a = requested.GetProperty(i.ToString());
+                var network = new Vector2(a[0].GetSingle(), a[1].GetSingle());
+                if (!network.IsFinite() || Math.Abs(network.X) > 1 || Math.Abs(network.Y) > 1)
+                    throw new InvalidDataException("Policy action out of range");
+                action = controls[i] == "policy" ? network : (action + network *
+                    new Vector2(Observation.ResidualScale[0], Observation.ResidualScale[1])).Clamp(-Vector2.One, Vector2.One);
+            }
+            if (i == 0 && rules.Get(cars[i].Id).Finished) action = Vector2.Zero;
+            cars[i].ApplyInput(new DriverCommand(action.X, Math.Max(0, action.Y), Math.Max(0, -action.Y)));
+            actions[i] = action;
+        }
+        score.Begin(actions[0], previous);
+        ticks = 0;
+        active = true;
+    }
+
+    public override void _ExitTree() => socket?.Dispose();
+}

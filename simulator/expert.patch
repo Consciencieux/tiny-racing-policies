@@ -1,0 +1,84 @@
+--- a/game/racing/ComputerDriver.cs
++++ b/game/racing/ComputerDriver.cs
+@@ -27,7 +27,14 @@
+ {
+     private const float SlowSpeed = 5;
+     private const float StoppedSpeed = 1;
+-    private const float LengthMargin = 3;
++    private float LengthMargin => 3 * FollowingMargin;
++    public float FollowingMargin { get; init; } = 1;
++    public float Pace { get; init; } = 1;
++    public float LaneRate { get; init; } = 1;
++    public bool ForwardOnly { get; init; }
++    public float TargetSpeed { get; private set; }
++    public (float Offset, float Rate, float Error, float Target) Hint =>
++        (lineOffset, offsetSpeed, pedals.PreviousBrakeError, target.Offset);
+     private const float LateralMargin = 0.25f;
+     private const float StoppedLookahead = 24f;
+     private const float TightPassSpeed = 2.5f;
+@@ -87,7 +94,7 @@
+     public DriverCommand Drive(LoopTrack track, VehicleHandle car, TrafficCar[] field, int index, float delta, bool finished)
+     {
+         TrafficCar own = field[index];
+-        if (!finished && RecoverIfStuck(track, car, own, delta) is DriverCommand recoveryCommand)
++        if (!ForwardOnly && !finished && RecoverIfStuck(track, car, own, delta) is DriverCommand recoveryCommand)
+             return recoveryCommand;
+
+         float speed = Math.Max(0, own.Speed);
+@@ -111,13 +118,14 @@
+                 target = other;
+         }
+
+-        MoveAcrossTrack(delta);
++        MoveAcrossTrack(delta * LaneRate);
+         float along = own.Track.Along;
+         LineSample here = SamplePath(along);
+         LineSample ahead = SamplePath(along + preview);
+         float steering = Steer(track, car, own, here, ahead, speed, preview);
+         float targetSpeed = finished ? Math.Min(here.Speed, 10) : here.Speed;
+-        targetSpeed = TrafficSpeed(track, field, index, targetSpeed, here.Curvature);
++        targetSpeed = TrafficSpeed(track, field, index, targetSpeed * Pace, here.Curvature);
++        TargetSpeed = targetSpeed;
+         var (throttle, brake) = pedals.Update(speed, targetSpeed, delta);
+         var command = new DriverCommand(steering, throttle, brake);
+         return manualGears ? command with { GearDelta = car.RecommendedGearDelta(command.Throttle) } : command;
+--- a/src/Racing.Core/AI/SpeedController.cs
++++ b/src/Racing.Core/AI/SpeedController.cs
+@@ -8,6 +8,7 @@
+ {
+     public const float MaxBrake = 0.85f;
+     private float previousBrakeError;
++    public float PreviousBrakeError => previousBrakeError;
+
+     public void Reset() => previousBrakeError = 0;
+
+--- a/src/Racing.Core/Racing/RaceRules.cs
++++ b/src/Racing.Core/Racing/RaceRules.cs
+@@ -22,6 +22,7 @@
+
+     // TORCS tCarRaceInfo._laps: incremented on each forward start-line crossing.
+     public int LapCount { get; internal set; }
++    public int ValidLaps { get; internal set; }
+     public bool Started => LapCount > 0;
+     public bool CurrentLapValid { get; internal set; } = true;
+     public string? Notice { get; internal set; }
+@@ -178,7 +179,10 @@
+     {
+         racer.LapCount++;
+         if (racer.LapCount > 1 && racer.CurrentLapValid)
++        {
+             racer.BestLap = Math.Min(racer.BestLap, time - racer.LapStart);
++            racer.ValidLaps++;
++        }
+
+         if (racer.LapCount > totalLaps)
+         {
+--- a/src/Racing.Core/Tracks/LoopTrack.cs
++++ b/src/Racing.Core/Tracks/LoopTrack.cs
+@@ -59,1 +59,6 @@
++    public float DistanceAt(int index) => distances[index];
++
++    public LoopTrack WithStartAt(int index) =>
++        index == 0 ? this : new LoopTrack(points.Skip(index).Concat(points.Take(index)), Width);
++
+     public Vector3 PointAt(float along)

@@ -1,0 +1,7 @@
+.venv/
+.racing/
+runs/
+data/
+models/
+__pycache__/
+*.pyc
