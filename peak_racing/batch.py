@@ -88,6 +88,8 @@ def write_comparison(run, baseline, saved, cfg):
         update = complete["decisions"] // cfg["rollout"]
         final = json.loads((path / "evaluation" / f"validation_{update:05d}.json").read_text())
         results[label] = dict(added_decisions=complete["decisions"], selected_update=complete["selected"],
+                              first_pace_decisions=complete.get("first_pace_decisions"),
+                              first_pace_seconds=complete.get("first_pace_seconds"), active_seconds=complete.get("active_seconds"),
                               final_results=final["results"], final_pace=final.get("pace"),
                               straight_passes=sum(case["passed"] for case in final.get("straight_checks", [])))
     if results["bc_ppo"]["added_decisions"] != results["continued_ppo"]["added_decisions"]:
@@ -116,6 +118,8 @@ def run_batch(batch, device, modes=None):
             model = models / mode
             saved = spec["devices"][mode]
             cfg = dict(spec["cfg"], input_mode=mode)
+            if saved.get("baseline"):
+                cfg.pop("stop_clean_pass_rate", None)
             if spec["method"] in ("m0_bc", "m2_bc_ppo") and not saved.get("dataset_id"):
                 data = batch / "demonstrations" / mode
                 data.parent.mkdir(exist_ok=True)

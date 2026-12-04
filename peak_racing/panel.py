@@ -274,9 +274,7 @@ def start(args):
         if args.baseline_batch:
             print(f"  对照批次  {args.baseline_batch}")
 
-    cfg = config(args.config)
-    if not args.resume:
-        cfg["observation"] = selected["observation"]
+    cfg = config(args.config, observation=selected["observation"] if not args.resume else None)
 
     project = Path(args.project or DEFAULT_PROJECT)
     if not args.resume and not (project / "simulation.json").exists():

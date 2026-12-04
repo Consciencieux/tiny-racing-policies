@@ -1,12 +1,18 @@
 input_mode = "gamepad"
 env_seed = 743981
-envs = 4
+envs = { state = 8, vision = 4 }
 rollout = 4096
 updates = [245, 733, 1465]
 pilot_updates = [20, 61, 122]
 branch_updates = 977
 straight_validation = true
 validation_interval = 61
+validation_workers = 4
+validation_block_size = 8
+ppo_full_every = 4
+bc_full_every = 5
+adaptive_m2 = false
+vision_shared_encoder = false
 save_interval = 122
 validation_episodes = 48
 validation_seed = 81000

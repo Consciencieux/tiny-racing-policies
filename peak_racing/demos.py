@@ -1,4 +1,5 @@
 import json
+import time
 from pathlib import Path
 
 import numpy as np
@@ -18,6 +19,7 @@ def collect(cfg, project, output, target):
     vision = cfg.get("observation") == "vision"
     records = []
     frames = 0
+    started = time.perf_counter()
     with RacingEnv(cfg, project, "expert", sampler) as env:
         # Finish the last episode, so a trajectory is never split at the budget boundary.
         while frames < target or len(records) < 2:
@@ -47,7 +49,7 @@ def collect(cfg, project, output, target):
         totals = tasks.setdefault(row["scenario"]["task"], dict(episodes=0, successes=0))
         totals["episodes"] += 1
         totals["successes"] += int(row["success"])
-    manifest = dict(mixture=cfg["mix"]["demos"], teacher_results=tasks, observation=cfg.get("observation", "state"), game_revision=REVISION, input_mode=cfg["input_mode"], expert="normal", steps=frames, episodes=records)
+    manifest = dict(collection_seconds=time.perf_counter() - started, mixture=cfg["mix"]["demos"], teacher_results=tasks, observation=cfg.get("observation", "state"), game_revision=REVISION, input_mode=cfg["input_mode"], expert="normal", steps=frames, episodes=records)
     (output / "manifest.json").write_text(json.dumps(manifest, indent=2))
 
 

@@ -1,4 +1,7 @@
 import json
+import os
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from collections import defaultdict
 from pathlib import Path
 from statistics import mean, median
@@ -46,7 +49,8 @@ def straight_checks(cfg, project, predict):
                 progress = info["legal_metres"] - start["legal_metres"]
                 hits = info["contacts"] - start["contacts"]
                 outside = info["offtrack_seconds"] - start["offtrack_seconds"]
-                cases.append(dict(origin=origin, rolling=rolling, legal_metres=progress, contacts=hits,
+                cases.append(dict(origin=origin, rolling=rolling, decisions=len(steering) + (90 if rolling else 0),
+                                  legal_metres=progress, contacts=hits,
                                   offtrack_seconds=outside, peak_lateral_metres=lateral, peak_steer=peak,
                                   first_gas_seconds=first_gas, pedals=pedals, steer=steering,
                                   passed=progress >= (20 if rolling else 3) and hits == 0 and outside == 0))
@@ -92,41 +96,125 @@ class SectorClock:
         self.last_distance, self.last_time = pos, now
 
 
-def run_cases(cfg, project, control, predict, cases):
-    rows = []
-    with RacingEnv(cfg, project, control) as env:
-        for spec in cases:
-            obs, start = env.reset(options={"scenario": spec})
-            timed = spec["task"] in ("lap", "flying_lap", "slow_corner") and "track_metres" in start
-            sectors = SectorClock(spec, start) if timed else None
-            launch_metres = None
-            total, steps = 0., 0
-            parts = np.zeros(7)
-            while True:
-                action = predict(obs[None])[0] if predict else env.neutral_action
-                obs, reward, terminated, truncated, info = env.step(action)
-                if sectors is not None:
-                    sectors.update(info)
-                if spec["start"] == "stationary" and launch_metres is None and info["elapsed"] >= 3 - 1e-5:
-                    launch_metres = info["legal_metres"] - start["legal_metres"]
-                parts += info["reward_parts"]
-                total += reward
-                steps += 1
-                if terminated or truncated:
-                    break
-            trial_seconds = (sum(s["seconds"] for s in sectors.rows) if sectors and info["success"]
-                             and len(sectors.rows) == len(sectors.ends) else None)
-            rows.append(dict(scenario=spec, **info, decisions=steps, episode_return=total, launch_metres=launch_metres,
-                             trial_seconds=trial_seconds, episode_reward_parts=parts.tolist(),
-                             handover_mps=start.get("forward_speed"), sectors=sectors.rows if sectors else []))
+def _replay_cases(env, cases, rows):
+    for index, spec in cases:
+        obs, start = env.reset(options={"scenario": spec})
+        timed = spec["task"] in ("lap", "flying_lap", "slow_corner") and "track_metres" in start
+        sectors = SectorClock(spec, start) if timed else None
+        launch_metres = None
+        total, steps = 0., 0
+        parts = np.zeros(7)
+        while True:
+            action = yield obs
+            obs, reward, terminated, truncated, info = env.step(action)
+            if sectors is not None:
+                sectors.update(info)
+            if spec["start"] == "stationary" and launch_metres is None and info["elapsed"] >= 3 - 1e-5:
+                launch_metres = info["legal_metres"] - start["legal_metres"]
+            parts += info["reward_parts"]
+            total += reward
+            steps += 1
+            if terminated or truncated:
+                break
+        trial_seconds = (sum(s["seconds"] for s in sectors.rows) if sectors and info["success"]
+                         and len(sectors.rows) == len(sectors.ends) else None)
+        rows[index] = dict(scenario=spec, **info, decisions=steps, episode_return=total, launch_metres=launch_metres,
+                         trial_seconds=trial_seconds, episode_reward_parts=parts.tolist(),
+                         handover_mps=start.get("forward_speed"), sectors=sectors.rows if sectors else [])
+
+
+def quick_cases(cases):
+    first = {}
+    for scene in cases:
+        if scene["task"] in ("lap", "flying_lap"):
+            first.setdefault((scene["track"], scene["task"]), scene)
+    return list(first.values())
+
+
+DEFAULT_VALIDATION_BLOCK_SIZE = 8
+
+
+def validation_block_size(cfg):
+    default = DEFAULT_VALIDATION_BLOCK_SIZE if cfg.get("validation_workers", 1) > 1 else None
+    return cfg.get("validation_block_size", default)
+
+
+def _case_blocks(cfg, cases, control):
+    size = validation_block_size(cfg)
+    if size is None:
+        return [cases]
+    # Godot's physical trajectory can depend on earlier episodes in the same world.
+    # Keep that history fixed when changing worker count or promoting a quick check.
+    quick_seeds = set()
+    if any(s.get("split") == "validation" for _, s in cases):
+        fixed = evaluation_cases(cfg, "validation", cfg["validation_episodes"], control)
+        quick_seeds = {s["seed"] for s in quick_cases(fixed)}
+    blocks = defaultdict(list)
+    for index, scene in cases:
+        split = scene.get("split")
+        start = cfg.get(f"{split}_seed", 0)
+        group = (scene["seed"] - start) // size
+        if split == "train" and "corner_slot" in scene:
+            group = scene["corner_slot"]
+        key = (split, "quick" if split == "validation" and scene["seed"] in quick_seeds else group)
+        blocks[key].append((index, scene))
+    return list(blocks.values())
+
+
+def _replay_lane(env, blocks, rows):
+    for i, block in enumerate(blocks):
+        if i:
+            env.close()
+        yield from _replay_cases(env, block, rows)
+
+
+def run_cases(cfg, project, control, predict, cases, *, usage=None):
+    """Each lane owns a Godot process and frame history. Only inference is shared."""
+    cases = list(enumerate(cases))
+    if not cases:
+        return []
+    blocks = _case_blocks(cfg, cases, control)
+    count = min(cfg.get("validation_workers", 1), len(blocks))
+    if usage is not None:
+        usage["workers"] = max(count, usage.get("workers", 0))
+    if count < 1:
+        raise ValueError("validation_workers must be positive")
+    rows = [{} for _ in cases]
+
+    def advance(lane, action):
+        try:
+            return lane.send(action)
+        except StopIteration:
+            return None
+
+    with ExitStack() as stack:
+        envs = []
+        for _ in range(count):
+            env = RacingEnv(cfg, project, control)
+            stack.callback(env.close)
+            envs.append(env)
+        pool = stack.enter_context(ThreadPoolExecutor(count)) if count > 1 else None
+        lanes = [_replay_lane(env, blocks[i::count], rows) for i, env in enumerate(envs)]
+        active = list(range(count))
+        actions = [None] * count
+        while active:
+            work = [lanes[i] for i in active]
+            observed = list(pool.map(advance, work, actions) if pool else map(advance, work, actions))
+            live = [(i, obs) for i, obs in zip(active, observed, strict=True) if obs is not None]
+            active = [i for i, _ in live]
+            if active:
+                actions = (list(predict(np.stack([obs for _, obs in live]))) if predict
+                           else [envs[i].neutral_action for i in active])
+                if len(actions) != len(active):
+                    raise ValueError("Policy returned an unexpected action batch size")
     return rows
 
 
-def evaluate(cfg, project, control, predict, split, episodes, *, solo_only=False):
+def evaluate(cfg, project, control, predict, split, episodes, *, solo_only=False, usage=None):
     cases = evaluation_cases(cfg, split, episodes, control)
     if solo_only:
         cases = (s for s in cases if s["task"] in ("lap", "flying_lap"))
-    return run_cases(cfg, project, control, predict, cases)
+    return run_cases(cfg, project, control, predict, cases, usage=usage)
 
 
 def corner_probes(cfg, project, control, predict, slots):
@@ -171,11 +259,19 @@ def time_trial_score(pace):
             -max(g["lap_ratio"] for g in groups), -mean(g["lap_ratio"] for g in groups))
 
 
+def clean_pass_counts(rows):
+    attempts = [r for r in rows if r["scenario"].get("pass_opportunity")
+                and r["scenario"]["task"] in ("pass_straight", "pass_bend")]
+    return sum(bool(r["clean_pass"]) for r in attempts), len(attempts)
+
+
 def summary(rows):
     def metrics(group):
         laps = [r["best_lap"] for r in group if r["success"] and r["best_lap"] is not None]
         distance = sum(r["legal_metres"] for r in group)
-        return dict(episodes=len(group), success=mean(float(r["success"]) for r in group),
+        passed, chances = clean_pass_counts(group)
+        return dict(clean_passes=passed, pass_opportunities=chances, clean_pass_rate=passed / chances if chances else None,
+                    episodes=len(group), success=mean(float(r["success"]) for r in group),
                     lap_median=median(laps) if laps else None,
                     contacts_per_100km=100000 * sum(r["contacts"] for r in group) / distance if distance else None,
                     major_contacts=sum(r["major_contacts"] for r in group),
@@ -259,10 +355,14 @@ def paired_laps(rows, baseline):
                 median_fraction_faster=median(delta) if delta else None)
 
 
-def write_evaluation(output, rows, baseline=None, straights=None, pace=None, corner_practice=None):
+def write_evaluation(output, rows, baseline=None, straights=None, pace=None, corner_practice=None, *, kind="full", timing=None, identity=None):
     path = Path(output)
     path.parent.mkdir(parents=True, exist_ok=True)
-    payload: dict[str, object] = dict(results=summary(rows), episodes=rows)
+    payload: dict[str, object] = dict(kind=kind, results=summary(rows), episodes=rows)
+    if identity is not None:
+        payload["validation_identity"] = identity
+    if timing is not None:
+        payload["timing"] = timing
     if corner_practice is not None:
         payload["corner_practice"] = corner_practice
     if pace is not None:
@@ -271,5 +371,7 @@ def write_evaluation(output, rows, baseline=None, straights=None, pace=None, cor
         payload["straight_checks"] = straights
     if baseline:
         payload["paired_laps"] = paired_laps(rows, baseline)
-    path.write_text(json.dumps(payload, indent=2, allow_nan=False))
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(payload, indent=2, allow_nan=False))
+    os.replace(tmp, path)
 

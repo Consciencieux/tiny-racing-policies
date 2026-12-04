@@ -9,6 +9,19 @@ from peak_racing.scenarios import config
 
 
 class BatchContracts(unittest.TestCase):
+    def test_default_comparison_uses_original_sampler_width(self):
+        from peak_racing.__main__ import launch_batch, parser
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            (root / "experiment.json").write_text(json.dumps(dict(cfg=dict(envs=4))))
+            args = parser().parse_args(["batch", "--baseline-batch", str(root)])
+            with patch("peak_racing.batch.create_batch", return_value=root) as create, patch("peak_racing.batch.run_batch"):
+                launch_batch(args, dict(config(), envs=8), root)
+                self.assertEqual(create.call_args.args[1]["envs"], 4)
+                args.config = root / "custom.toml"
+                launch_batch(args, dict(config(), envs=8), root)
+                self.assertEqual(create.call_args.args[1]["envs"], 8)
+
     def test_both_devices_share_one_config_and_each_exports_once(self):
         with tempfile.TemporaryDirectory() as work, patch("peak_racing.train.read_simulation", return_value={}):
             root = Path(work)
