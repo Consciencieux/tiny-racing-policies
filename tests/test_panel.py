@@ -40,6 +40,7 @@ class PanelContracts(unittest.TestCase):
                 patch("peak_racing.panel.key_reader", return_value=reader), \
                 patch("peak_racing.panel.draw"):
             picked = run_panel(selected, ["auto", "cuda", "cpu"])
+        assert picked is not None
         self.assertEqual(picked["input_mode"], "both")
 
     def test_escape_cancels(self):

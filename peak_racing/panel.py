@@ -3,7 +3,6 @@
 The panel runs in Python rather than in a shell so Windows and POSIX read the
 same arrow keys and only list accelerators the machine actually has.
 """
-import os
 import sys
 import unicodedata
 from pathlib import Path
@@ -113,38 +112,38 @@ def draw(selected, devices, current):
     sys.stdout.flush()
 
 
-class WindowsKeys:
-    def read(self):
-        import msvcrt
+if sys.platform == "win32":
+    class WindowsKeys:
+        def read(self):
+            import msvcrt
 
-        char = msvcrt.getwch()
-        if char in ("\x00", "\xe0"):
-            return {"H": "up", "P": "down", "K": "left", "M": "right"}.get(msvcrt.getwch())
-        return {"\r": "enter", "\x1b": "escape", "\t": "tab", "\x03": "escape"}.get(char)
+            char = msvcrt.getwch()
+            if char in ("\x00", "\xe0"):
+                return {"H": "up", "P": "down", "K": "left", "M": "right"}.get(msvcrt.getwch())
+            return {"\r": "enter", "\x1b": "escape", "\t": "tab", "\x03": "escape"}.get(char)
 
-    def close(self):
-        pass
+        def close(self):
+            pass
+else:
+    class PosixKeys:
+        def __init__(self):
+            import termios
+            import tty
 
+            self.termios = termios
+            self.fd = sys.stdin.fileno()
+            self.saved = termios.tcgetattr(self.fd)
+            tty.setraw(self.fd)
 
-class PosixKeys:
-    def __init__(self):
-        import termios
-        import tty
+        def read(self):
+            char = sys.stdin.read(1)
+            if char == "\x1b":
+                sequence = sys.stdin.read(2)
+                return {"[A": "up", "[B": "down", "[C": "right", "[D": "left"}.get(sequence, "escape")
+            return {"\r": "enter", "\n": "enter", "\t": "tab", "\x03": "escape"}.get(char)
 
-        self.termios = termios
-        self.fd = sys.stdin.fileno()
-        self.saved = termios.tcgetattr(self.fd)
-        tty.setraw(self.fd)
-
-    def read(self):
-        char = sys.stdin.read(1)
-        if char == "\x1b":
-            sequence = sys.stdin.read(2)
-            return {"[A": "up", "[B": "down", "[C": "right", "[D": "left"}.get(sequence, "escape")
-        return {"\r": "enter", "\n": "enter", "\t": "tab", "\x03": "escape"}.get(char)
-
-    def close(self):
-        self.termios.tcsetattr(self.fd, self.termios.TCSADRAIN, self.saved)
+        def close(self):
+            self.termios.tcsetattr(self.fd, self.termios.TCSADRAIN, self.saved)
 
 
 def plain_panel(selected, devices):
@@ -169,7 +168,7 @@ def plain_panel(selected, devices):
 
 
 def key_reader():
-    return WindowsKeys() if os.name == "nt" else PosixKeys()
+    return WindowsKeys() if sys.platform == "win32" else PosixKeys()
 
 
 def run_panel(selected, devices):
@@ -207,7 +206,7 @@ def run_panel(selected, devices):
 
 def enable_ansi():
     """Turn on escape sequences in classic Windows consoles."""
-    if os.name != "nt":
+    if sys.platform != "win32":
         return
     import ctypes
 
@@ -228,8 +227,11 @@ def resolve_device(requested, devices):
 
 def start(args):
     for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if not callable(reconfigure):
+            continue
         try:
-            stream.reconfigure(encoding="utf-8")
+            reconfigure(encoding="utf-8")
         except (AttributeError, ValueError):
             pass
     from . import __main__ as cli

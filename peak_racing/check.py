@@ -38,7 +38,9 @@ def check(cfg, project, device="cpu"):
                 previous = current
             assert not np.array_equal(first, previous)
             # Keep the player's pose and course fixed; add a car in the visible lane.
-            other = dict(scene["grid"][0], control="parked", along=scene["grid"][0]["along"] + 12)
+            other = scene["grid"][0].copy()
+            other["control"] = "parked"
+            other["along"] += 12
             scene["grid"].append(other)
             occupied, _ = env.reset(options={"scenario": scene})
             assert np.mean(occupied[-3:] != first[-3:]) > 0.001

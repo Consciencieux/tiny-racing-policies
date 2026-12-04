@@ -26,7 +26,7 @@ def training_device(requested):
     return requested
 
 
-def policy_kwargs():
+def policy_kwargs() -> dict[str, object]:
     return dict(net_arch=dict(pi=[256, 256], vf=[256, 256]), activation_fn=nn.Tanh, log_std_init=-0.7)
 
 

@@ -6,7 +6,7 @@ from peak_racing.scenarios import COURSES, Sampler, config, evaluation_cases
 
 class PaceTests(unittest.TestCase):
     def test_slow_track_and_failed_laps_keep_traffic_closed(self):
-        def result(track, seed, launch=20., lap=40., success=True, task="lap"):
+        def result(track, seed, launch: float | None = 20., lap=40., success=True, task="lap"):
             return dict(scenario=dict(track=track, seed=seed, task=task), launch_metres=launch,
                         best_lap=lap, trial_seconds=lap, success=success, contacts=0)
         standing = [result("a", 1), result("b", 2), result("b", 3)]
@@ -19,8 +19,10 @@ class PaceTests(unittest.TestCase):
         self.assertFalse(pace_report(teacher, teacher, limits, expected_tracks=["a", "b", "c"])["ready"])
         slow_flying = standing + [flying[0], dict(flying[1], trial_seconds=48.)]
         self.assertFalse(pace_report(slow_flying, teacher, limits)["ready"])
-        self.assertGreater(time_trial_score(pace_report(teacher, teacher, limits)),
-                           time_trial_score(pace_report(slow_flying, teacher, limits)))
+        reference_score = time_trial_score(pace_report(teacher, teacher, limits))
+        slow_score = time_trial_score(pace_report(slow_flying, teacher, limits))
+        assert reference_score is not None and slow_score is not None
+        self.assertGreater(reference_score, slow_score)
         self.assertIsNone(time_trial_score(pace_report(standing, teacher, limits)))
         slow = [teacher[0], result("b", 2, launch=10., lap=60.), result("b", 3, success=False)] + flying
         report = pace_report(slow, teacher, limits)
@@ -46,8 +48,8 @@ class PaceTests(unittest.TestCase):
         self.assertEqual([round(s["seconds"], 3) for s in corner.rows], [3., 3.5, 3.5])
 
     def test_weak_corner_sampling_is_train_only_and_resumable(self):
-        def probe(slot, *, clean=True, seconds=5., metres=100.):
-            return dict(scenario=dict(track="meadow", split="train", corner_slot=slot, distance=100.),
+        def probe(slot, *, split="train", clean=True, seconds=5., metres=100.):
+            return dict(scenario=dict(track="meadow", split=split, corner_slot=slot, distance=100.),
                         success=clean, contacts=int(not clean), offtrack_seconds=0., trial_seconds=seconds,
                         legal_metres=metres, sectors=[dict(seconds=seconds)])
         refs = [probe(i) for i in range(3)]
@@ -55,10 +57,8 @@ class PaceTests(unittest.TestCase):
         weak = update_corner_practice(history, [probe(0, seconds=8), probe(1, clean=False, metres=12), probe(2)], refs)
         self.assertEqual(weak, [("meadow", 1), ("meadow", 0)])
         self.assertEqual(update_corner_practice(history, [probe(1)], refs), [("meadow", 0)])
-        invalid = probe(0)
-        invalid["scenario"]["split"] = "validation"
         with self.assertRaises(ValueError):
-            update_corner_practice(history, [invalid], refs)
+            update_corner_practice(history, [probe(0, split="validation")], refs)
         cfg = config()
         cfg["mix"]["speed"] = {"corner": 1.}
         first = Sampler(cfg, 42, ["speed"], [100])

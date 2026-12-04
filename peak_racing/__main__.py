@@ -1,5 +1,4 @@
 import argparse
-import json
 from pathlib import Path
 
 from .prepare import DEFAULT_PROJECT, ROOT, prepare
@@ -114,6 +113,16 @@ def launch_batch(args, cfg, project):
     run_batch(batch, args.device)
 
 
+def command_config(args):
+    from .scenarios import config
+    cfg = config(args.config)
+    if args.observation:
+        cfg["observation"] = args.observation
+    if args.input_mode:
+        cfg["input_mode"] = args.input_mode
+    return cfg
+
+
 def main():
     cli = parser()
     args = cli.parse_args()
@@ -127,12 +136,12 @@ def main():
         except ValueError as error:
             cli.error(str(error))
         return
-    from .scenarios import config
     project: Path = getattr(args, "project", None) or DEFAULT_PROJECT
     if hasattr(args, "device"):
         from .models import training_device
         args.device = training_device(args.device)
     if args.command == "batch":
+        from .scenarios import config
         cfg = config(args.config)
         try:
             launch_batch(args, cfg, project)
@@ -140,21 +149,17 @@ def main():
             cli.error(str(error))
         return
 
-    if hasattr(args, "config"):
-        cfg = config(args.config)
-        if args.observation:
-            cfg["observation"] = args.observation
-        if args.input_mode:
-            cfg["input_mode"] = args.input_mode
     if args.command == "check":
         from .check import check
-        check(cfg, project, args.device)
+        check(command_config(args), project, args.device)
     elif args.command == "demos":
         from .demos import collect
+        cfg = command_config(args)
         output = args.output or default_data(cfg)
         collect(cfg, project, output, cfg["demo_steps"] if args.steps is None else args.steps)
     elif args.command in ("train", "pilot", "run-matrix"):
         from .train import initialize, execute, read_run
+        cfg = command_config(args)
         args.data = args.data or default_data(cfg)
         pilot = args.command == "pilot"
         runs = (args.runs or ROOT / "runs" / ("pilot" if pilot else "main")) / cfg.get("observation", "state") / cfg["input_mode"]
@@ -195,6 +200,7 @@ def main():
         export_run(args.run, args.output, args.checkpoint)
     elif args.command == "evaluate":
         from .evaluate import evaluate, write_evaluation
+        cfg = command_config(args)
         predict, control = None, "expert"
         if args.run:
             from stable_baselines3 import PPO

@@ -82,6 +82,7 @@ class Scenario(TypedDict):
     start: str
     surface: str
     corner_slot: NotRequired[int]
+    fixed_opponents: NotRequired[bool]
     pass_opportunity: bool
 
 
@@ -204,5 +205,6 @@ def evaluation_cases(cfg, split, episodes, control):
             scene["grid"][0]["lane"] = float(grid_rng.uniform(-1.5, 1.5))
             if scene["start"] == "stationary":
                 scene["grid"][0]["along"] = float(grid_rng.uniform(-6., -3.))
-        yield dict(scene, fixed_opponents=True)
+        scene["fixed_opponents"] = True
+        yield scene
 
