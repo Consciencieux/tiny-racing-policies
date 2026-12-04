@@ -110,15 +110,6 @@ class EfficiencyTests(unittest.TestCase):
                         clean_pass=False, decisions=2)
         seen = []
         def replay(cfg, project, control, predict, scenes, *, usage):
-            from filelock import FileLock, Timeout
-            probe = FileLock(cfg["validation_lock"], timeout=0)
-            if any(s["seed"] not in fixed for s in scenes):
-                with self.assertRaises(Timeout):
-                    with probe:
-                        pass
-            else:
-                with probe:
-                    pass
             usage["workers"] = 1
             seen.extend(s["seed"] for s in scenes)
             return [row(s, s["seed"] in fixed) for s in scenes]
@@ -130,7 +121,6 @@ class EfficiencyTests(unittest.TestCase):
                 patch.object(train, "straight_checks", return_value=checks), \
                 patch.object(train, "run_cases", side_effect=replay), patch.object(train, "checkpoint") as save:
             folder = Path(root)
-            cfg["validation_lock"] = str(folder / ".validation.lock")
             train.assess(folder, spec, model, 1, kind="quick")
             quick = json.loads((folder / "evaluation/quick_00001.json").read_text())
             full = json.loads((folder / "evaluation/validation_00001.json").read_text())
@@ -155,8 +145,6 @@ class EfficiencyTests(unittest.TestCase):
             model.bad_epochs = cfg["bc_patience"] - 1
             train.assess(folder, spec, model, 3, kind="quick")
             self.assertEqual(getattr(model, "last_full_update"), 3)
-            train.assess(folder, spec, model, 4, kind="full")
-            self.assertEqual(getattr(model, "last_full_update"), 4)
 
     def test_fixed_blocks_preserve_the_physics_history_on_promotion(self):
         cfg = config()

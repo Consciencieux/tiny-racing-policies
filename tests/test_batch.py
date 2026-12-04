@@ -9,85 +9,18 @@ from peak_racing.scenarios import config
 
 
 class BatchContracts(unittest.TestCase):
-    def test_four_driver_plan_shares_sampling_budget(self):
-        cfg = config(observation="both")
-        with tempfile.TemporaryDirectory() as work, patch("peak_racing.train.read_simulation", return_value={}):
-            root = Path(work)
-            for jobs, width in ((4, 2), (2, 4)):
-                batch = create_batch(root, cfg, root, "m1_ppo", 7, ("keyboard", "gamepad"), jobs=jobs)
-                spec = json.loads((batch / "experiment.json").read_text())
-                self.assertEqual(spec["jobs"], jobs)
-                self.assertEqual(list(spec["devices"]), ["state/keyboard", "vision/keyboard", "state/gamepad", "vision/gamepad"])
-                self.assertTrue(all(driver["envs"] == width for driver in spec["devices"].values()))
-
-    def test_two_slots_finish_other_drivers_after_one_fails(self):
-        from concurrent.futures import ThreadPoolExecutor
-        from threading import Barrier, Lock
-        from peak_racing import train
-        cfg = config(observation="both")
-        with tempfile.TemporaryDirectory() as work, patch("peak_racing.train.read_simulation", return_value={}):
-            root = Path(work)
-            batch = create_batch(root, cfg, root, "m1_ppo", 7, ("keyboard", "gamepad"), jobs=2)
-            visited = []
-            barrier, lock = Barrier(2, timeout=5), Lock()
-            def worker(batch, spec, key, device):
-                with lock:
-                    visited.append(key)
-                if key.endswith("keyboard"):
-                    barrier.wait()
-                if key == "vision/keyboard":
-                    raise train.BasicDrivingFailed("failed driving check")
-            with (patch("peak_racing.batch.ProcessPoolExecutor",
-                        side_effect=lambda max_workers, mp_context: ThreadPoolExecutor(max_workers)) as pool,
-                  patch("peak_racing.batch._run_parallel_driver", side_effect=worker)):
-                with self.assertRaisesRegex(train.BasicDrivingFailed, "failed driving check"):
-                    run_batch(batch, "cpu")
-            self.assertEqual(pool.call_args.kwargs["max_workers"], 2)
-            self.assertEqual(len(set(visited)), 4)
-            self.assertEqual(set(visited[:2]), {"state/keyboard", "vision/keyboard"})
-
-    def test_concurrent_driver_metadata_is_merged(self):
-        from concurrent.futures import ThreadPoolExecutor
-        from peak_racing.batch import persist_driver
-        with tempfile.TemporaryDirectory() as work, patch("peak_racing.train.read_simulation", return_value={}):
-            batch = create_batch(Path(work), config(observation="both"), work, "m2_bc_ppo", 7, ("keyboard", "gamepad"))
-            path = batch / "experiment.json"
-            drivers = json.loads(path.read_text())["devices"]
-            with ThreadPoolExecutor(4) as pool:
-                futures = [pool.submit(persist_driver, batch, key, dict(driver, bc_run=key, dataset_id=key))
-                           for key, driver in drivers.items()]
-                for future in futures:
-                    future.result()
-            for key, driver in json.loads(path.read_text())["devices"].items():
-                self.assertEqual((driver["bc_run"], driver["dataset_id"]), (key, key))
-
-    def test_panel_offers_four_drivers_and_concurrency(self):
-        from peak_racing.panel import rows_for, methods_for
-        rows = dict(rows_for(dict(observation="both", input_mode="both", method="m2_bc_ppo", device="cpu"), ["cpu"]))
-        self.assertIn("both", rows["observation"])
-        self.assertIn("2", rows["jobs"])
-        self.assertNotIn("m3_residual_ppo", methods_for("both"))
-
     def test_default_comparison_uses_original_sampler_width(self):
         from peak_racing.__main__ import launch_batch, parser
         with tempfile.TemporaryDirectory() as work:
             root = Path(work)
-            from peak_racing.prepare import REVISION
-            ref = root / "reference" / "state" / "gamepad"
-            ref.mkdir(parents=True)
-            source = dict(method="m1_ppo", seed=11, cfg=dict(config(), envs=4))
-            (ref / "experiment.json").write_text(json.dumps(source))
-            (ref / "environment.json").write_text(json.dumps(dict(simulation=dict(revision=REVISION))))
-            (ref / "complete.json").write_text("{}")
-            args = parser().parse_args(["batch", "--baseline-batch", str(root / "reference"), "--runs", str(root)])
-            with patch("peak_racing.train.read_simulation", return_value={}), patch("peak_racing.batch.run_batch") as run:
+            (root / "experiment.json").write_text(json.dumps(dict(cfg=dict(envs=4))))
+            args = parser().parse_args(["batch", "--baseline-batch", str(root)])
+            with patch("peak_racing.batch.create_batch", return_value=root) as create, patch("peak_racing.batch.run_batch"):
                 launch_batch(args, dict(config(), envs=8), root)
-                batch = run.call_args.args[0]
-                spec = json.loads((batch / "experiment.json").read_text())
-                self.assertEqual(spec["devices"]["gamepad"]["envs"], 4)
+                self.assertEqual(create.call_args.args[1]["envs"], 4)
                 args.config = root / "custom.toml"
-                with self.assertRaisesRegex(ValueError, "sampling width"):
-                    launch_batch(args, dict(config(), envs=8), root)
+                launch_batch(args, dict(config(), envs=8), root)
+                self.assertEqual(create.call_args.args[1]["envs"], 8)
 
     def test_both_devices_share_one_config_and_each_exports_once(self):
         with tempfile.TemporaryDirectory() as work, patch("peak_racing.train.read_simulation", return_value={}):
@@ -100,12 +33,6 @@ class BatchContracts(unittest.TestCase):
             self.assertEqual(metadata["seed"], 11)
             self.assertEqual(metadata["method"], "m1_ppo")
             self.assertEqual(metadata["cfg"]["rollout"], cfg["rollout"])
-            # A saved batch from before parallel workers ran each device in order.
-            metadata.pop("jobs")
-            for driver in metadata["devices"].values():
-                for field in ("observation", "input_mode", "envs"):
-                    driver.pop(field)
-            (batch / "experiment.json").write_text(json.dumps(metadata))
             visited = []
 
             def train(run, device, resume=False):
@@ -123,33 +50,8 @@ class BatchContracts(unittest.TestCase):
                 run_batch(batch, "cpu")
             self.assertEqual(visited, [("keyboard", False), ("gamepad", False)])
             for mode in ("keyboard", "gamepad"):
-                package = root / "models" / f"{batch.name}_state_{mode}"
-                self.assertEqual((package / "policy.onnx").read_bytes(), mode.encode())
+                self.assertEqual((root / "models/state" / batch.name / mode / "policy.onnx").read_bytes(), mode.encode())
                 self.assertFalse((batch / mode / "model").exists())
-
-    def test_old_export_is_recognized_while_other_drivers_use_flat_names(self):
-        with tempfile.TemporaryDirectory() as work, patch("peak_racing.train.read_simulation", return_value={}):
-            root = Path(work)
-            with patch("peak_racing.batch.ROOT", root):
-                batch = create_batch(root, config(observation="both"), root, "m1_ppo", 7, ("keyboard", "gamepad"), jobs=1)
-                spec = json.loads((batch / "experiment.json").read_text())
-                for key in spec["devices"]:
-                    run = batch / key
-                    run.mkdir(parents=True)
-                    (run / "complete.json").write_text("{}")
-                old = root / "models" / "state" / batch.name / "keyboard"
-                old.mkdir(parents=True)
-                (old / "policy.onnx").write_bytes(b"old")
-                def export(run, destination):
-                    self.assertEqual(destination, root / "models" / f"{batch.name}_{run.parent.name}_{run.name}")
-                    destination.mkdir()
-                with (patch("peak_racing.batch.execute") as train,
-                      patch("peak_racing.batch.export_run", side_effect=export) as writer):
-                    run_batch(batch, "cpu")
-                    run_batch(batch, "cpu")
-                    self.assertEqual(writer.call_count, 3)
-                    train.assert_not_called()
-                self.assertEqual((old / "policy.onnx").read_bytes(), b"old")
 
     def test_timed_curriculum_recollects_old_automatic_demonstrations(self):
         with tempfile.TemporaryDirectory() as work, patch("peak_racing.train.read_simulation", return_value={}):

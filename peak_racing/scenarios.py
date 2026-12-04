@@ -26,12 +26,10 @@ def config(path=None, *, observation=None):
     if observation is not None:
         cfg["observation"] = observation
     widths = cfg["envs"]
-    if not isinstance(widths, dict):
-        widths = dict(state=widths, vision=widths)
-    if set(widths) != {"state", "vision"} or any(type(n) is not int or n < 1 or cfg["rollout"] % n for n in widths.values()):
-        raise ValueError("envs must specify positive state and vision widths that divide rollout")
-    kind = cfg.get("observation", "state")
-    cfg["envs"] = widths if kind == "both" else widths[kind]
+    if isinstance(widths, dict):
+        if set(widths) != {"state", "vision"} or any(type(n) is not int or n < 1 or cfg["rollout"] % n for n in widths.values()):
+            raise ValueError("envs must specify positive state and vision widths that divide rollout")
+        cfg["envs"] = widths[cfg.get("observation", "state")]
     cfg.setdefault("input_mode", "gamepad")
     if cfg["input_mode"] not in ("keyboard", "gamepad"):
         raise ValueError("Expected keyboard or gamepad input")
@@ -47,7 +45,7 @@ def config(path=None, *, observation=None):
     if gate and not (0 < gate["min_launch_ratio"] <= 1 and gate["max_lap_ratio"] >= 1
                      and 0 < gate["min_clean_lap_fraction"] <= 1):
         raise ValueError("Invalid pace gate thresholds")
-    for name in ("sampling_env_budget", "validation_workers", "validation_block_size", "ppo_full_every", "bc_full_every", "validation_interval"):
+    for name in ("validation_workers", "validation_block_size", "ppo_full_every", "bc_full_every", "validation_interval"):
         if type(cfg.get(name, 1)) is not int or cfg.get(name, 1) < 1:
             raise ValueError(f"{name} must be a positive integer")
     for name in ("adaptive_m2", "vision_shared_encoder"):
@@ -57,7 +55,7 @@ def config(path=None, *, observation=None):
     if target is not None and not (type(target) in (int, float) and 0 < target <= 1 and gate):
         raise ValueError("stop_clean_pass_rate needs a pace gate and a fraction in (0,1]")
     batch = cfg["ppo"]["batch_size"]
-    if cfg["rollout"] % batch:
+    if cfg["envs"] <= 0 or cfg["rollout"] % cfg["envs"] or cfg["rollout"] % batch:
         raise ValueError("rollout must be divisible by envs and batch_size")
     for key in ("updates", "pilot_updates"):
         a, b, c = cfg[key]
