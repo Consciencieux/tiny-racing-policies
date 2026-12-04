@@ -18,6 +18,16 @@ from peak_racing.train import checkpoint, restore_rng
 
 
 class TrainingContracts(unittest.TestCase):
+    def test_sampling_width_follows_observation_and_preserves_scalar_configs(self):
+        from peak_racing.prepare import ROOT
+        self.assertEqual(config(observation="state")["envs"], 8)
+        self.assertEqual(config(observation="vision")["envs"], 4)
+        with tempfile.TemporaryDirectory() as work:
+            old = Path(work) / "old.toml"
+            lines = (ROOT / "experiment.toml").read_text().splitlines()
+            old.write_text("\n".join("envs = 2" if line.startswith("envs = ") else line for line in lines))
+            self.assertEqual(config(old, observation="vision")["envs"], 2)
+
     def test_device_selection(self):
         with patch("torch.cuda.is_available", return_value=False), \
                 patch("torch.backends.mps.is_available", return_value=False):
@@ -100,6 +110,41 @@ class TrainingContracts(unittest.TestCase):
                 export_actor(model.policy, method, run / method)
                 verify_export(run / method)
 
+    def test_environment_and_optimizer_timers_fit_inside_an_update(self):
+        import time
+        import gymnasium as gym
+        from stable_baselines3.common.vec_env import DummyVecEnv
+        from peak_racing.train import RolloutStats, TimedVector
+
+        class ShortRace(gym.Env):
+            observation_space = gym.spaces.Box(-1., 1., (256,), dtype=np.float32)
+            action_space = gym.spaces.Box(-1., 1., (2,), dtype=np.float32)
+
+            def reset(self, *, seed=None, options=None):
+                return np.zeros(256, np.float32), {}
+
+            def step(self, action):
+                time.sleep(.001)
+                return (np.zeros(256, np.float32), 0., False, False,
+                        dict(reward_parts=[0.] * 7, physics_steps=4, executed_action=action, end_reason=""))
+
+        torch.set_num_threads(1)
+        cfg = dict(config(), envs=1, rollout=16)
+        cfg["ppo"] = dict(cfg["ppo"], n_epochs=1, batch_size=8)
+        env = TimedVector(DummyVecEnv([ShortRace]))
+        try:
+            model = new_ppo(env, cfg, 17, "cpu", "m1_ppo")
+            stats = RolloutStats()
+            start = time.perf_counter()
+            model.learn(16, callback=stats)
+            seconds = time.perf_counter() - start
+            self.assertGreater(env.step_seconds, 0.)
+            self.assertGreater(model.optimizer_seconds, 0.)
+            self.assertGreaterEqual(stats.rollout_seconds, env.step_seconds)
+            self.assertGreaterEqual(seconds, stats.rollout_seconds + model.optimizer_seconds)
+        finally:
+            env.close()
+
     def test_keyboard_action_and_onnx_agree_with_ppo(self):
         from peak_racing.models import FrozenActor
         cfg = dict(config(), input_mode="keyboard")
@@ -115,10 +160,52 @@ class TrainingContracts(unittest.TestCase):
                 path = Path(work) / method
                 export_actor(model.policy, method, path, batch_id="batch_123")
                 metadata = json.loads((path / "model.json").read_text())
-                self.assertEqual(metadata["name"], "batch_123_keyboard")
+                self.assertEqual(metadata["name"], "batch_123_state_keyboard")
                 self.assertEqual(metadata["batch_id"], "batch_123")
                 np.testing.assert_array_equal(FrozenActor(path)(observations),
                                               model.predict(observations, deterministic=True)[0])
+
+    def test_visual_encoders_restore_and_export_both_input_methods(self):
+        from peak_racing.models import FrozenActor
+        from peak_racing.scenarios import IMAGE_SHAPE
+        torch.set_num_threads(1)
+        images = np.random.default_rng(17).integers(0, 256, (4, *IMAGE_SHAPE), dtype=np.uint8)
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            for mode in ("keyboard", "gamepad"):
+                cfg = dict(config(), observation="vision", input_mode=mode)
+                env = RacingEnv(cfg, work)
+                source = new_ppo(env, cfg, 7, "cpu", "m0_bc")
+                expected = source.predict(images, deterministic=True)[0]
+                same_teacher = new_ppo(env, dict(cfg, vision_shared_encoder=True), 7, "cpu", "m0_bc")
+                np.testing.assert_array_equal(same_teacher.predict(images, deterministic=True)[0], expected)
+                for shared in (False, True):
+                    learner = new_ppo(env, dict(cfg, vision_shared_encoder=shared), 11, "cpu", "m2_bc_ppo")
+                    policy = learner.policy
+                    self.assertEqual(policy.pi_features_extractor is policy.vf_features_extractor, shared)
+                    copy_actor(source.policy, policy)
+                    self.assertFalse(policy.optimizer.state)
+                    np.testing.assert_allclose(learner.predict(images, deterministic=True)[0], expected, atol=1e-5)
+                    batch = torch.as_tensor(images)
+                    value, log_prob, _ = policy.evaluate_actions(batch, torch.as_tensor(expected))
+                    loss = (value - 1.).square().mean() - log_prob.mean()
+                    policy.optimizer.zero_grad()
+                    loss.backward()
+                    policy.optimizer.step()
+                    optimized = learner.predict(images, deterministic=True)[0]
+                    filename = root / f"{mode}_{shared}.zip"
+                    learner.save(filename)
+                    restored = PPO.load(filename, device="cpu")
+                    self.assertEqual(restored.policy.pi_features_extractor is restored.policy.vf_features_extractor, shared)
+                    self.assertTrue(restored.policy.optimizer.state)
+                    np.testing.assert_allclose(restored.predict(images, deterministic=True)[0], optimized, atol=1e-5)
+                    package = filename.with_suffix("")
+                    export_actor(restored.policy, "m2_bc_ppo", package, batch_id="batch_123")
+                    self.assertEqual(json.loads((package / "model.json").read_text())["name"],
+                                     f"batch_123_vision_{mode}")
+                    actor = FrozenActor(package)
+                    for count in (1, 4):
+                        np.testing.assert_allclose(actor(images[:count]), optimized[:count], atol=1e-5)
 
     def test_demonstrations_split_by_episode(self):
         with tempfile.TemporaryDirectory() as work:

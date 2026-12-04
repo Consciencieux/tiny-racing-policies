@@ -3,6 +3,7 @@ import math
 from pathlib import Path
 import shutil
 import tempfile
+import time
 
 import numpy as np
 import torch
@@ -12,6 +13,45 @@ from stable_baselines3 import PPO
 
 from .prepare import REVISION, SIM
 from .scenarios import CONTRACT, VISION, IMAGE_SHAPE, dimension
+
+
+class TrainedPPO(PPO):
+    """PPO plus the run state stored in each checkpoint."""
+
+    epoch: int
+    bad_epochs: int
+    best_score: list | None
+    selected_at: int
+    saved_rng: bytes
+    time_trial_at: int
+    best_time_trial_score: list
+    corner_history: dict
+    corner_probe_index: int
+    weak_corners: list
+    pace_ready: bool
+    last_full_update: int
+    best_quick_score: list
+    quick_checks: int
+    basic_ready: bool
+    last_quick_improved: bool
+    first_pace_update: int | None
+    first_pace_seconds: float | None
+    active_seconds: float
+    pass_streak: int
+    worker_states: list
+    pool: list
+    anchors: list
+    results: dict
+    losses: dict
+
+    def train(self) -> None:
+        if self.device.type == "cuda":
+            torch.cuda.synchronize(self.device)
+        start = time.perf_counter()
+        super().train()
+        if self.device.type == "cuda":
+            torch.cuda.synchronize(self.device)
+        self.optimizer_seconds = time.perf_counter() - start
 
 
 def training_device(requested):
@@ -34,8 +74,9 @@ def new_ppo(env, cfg, seed, device, method):
     vision = cfg.get("observation") == "vision"
     kwargs = policy_kwargs()
     if vision:
-        kwargs.update(features_extractor_kwargs=dict(features_dim=128), share_features_extractor=False)
-    model = PPO("CnnPolicy" if vision else "MlpPolicy", env, seed=seed, device=device, n_steps=cfg["rollout"] // cfg["envs"],
+        shared = method != "m0_bc" and cfg.get("vision_shared_encoder", False)
+        kwargs.update(features_extractor_kwargs=dict(features_dim=128), share_features_extractor=shared)
+    model = TrainedPPO("CnnPolicy" if vision else "MlpPolicy", env, seed=seed, device=device, n_steps=cfg["rollout"] // cfg["envs"],
                 learning_rate=cfg["lr_start"], policy_kwargs=kwargs, **cfg["ppo"])
     if method == "m3_residual_ppo":
         layer = model.policy.action_net
@@ -109,6 +150,10 @@ class FrozenActor:
         return out
 
 
+def model_name(batch_id: str, observation: str, input_mode: str) -> str:
+    return f"{batch_id}_{observation}_{input_mode}"
+
+
 def export_actor(policy, method, destination, capability=None, *, batch_id=None):
     from copy import deepcopy
     destination = Path(destination)
@@ -130,13 +175,16 @@ def export_actor(policy, method, destination, capability=None, *, batch_id=None)
                               output_names=["action"], dynamic_shapes=({0: torch.export.Dim("batch")},),
                               opset_version=18, dynamo=True, external_data=False, verbose=False)
             reference = actor(x).numpy()
-        metadata = dict(observation="vision" if actor.vision else "state", game_revision=REVISION, input_mode="keyboard" if actor.keyboard else "gamepad", method=method, control="residual" if residual else "policy", input_dim=size, action_dim=2,
+        observation = "vision" if actor.vision else "state"
+        input_mode = "keyboard" if actor.keyboard else "gamepad"
+        metadata = dict(observation=observation, game_revision=REVISION, input_mode=input_mode,
+                        method=method, control="residual" if residual else "policy", input_dim=size, action_dim=2,
                         decision_hz=CONTRACT["physics_hz"] / CONTRACT["action_repeat"],
                         residual_scale=([1, 1] if actor.keyboard else CONTRACT["residual_scale"]) if residual else None,
                         base_driver="Peak Racing ComputerDriver / normal / forward only" if residual else None)
         if batch_id is not None:
             metadata["batch_id"] = batch_id
-            metadata["name"] = f"{batch_id}_{metadata['input_mode']}"
+            metadata["name"] = model_name(batch_id, observation, input_mode)
         (package / "model.json").write_text(json.dumps(metadata, indent=2))
         (package / "capability.json").write_text(json.dumps(capability or {}, indent=2))
         shutil.copy2(SIM / ("vision.json" if actor.vision else "observation.json"), package / "observation.json")

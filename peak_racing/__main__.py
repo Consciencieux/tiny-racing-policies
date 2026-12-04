@@ -1,4 +1,6 @@
 import argparse
+import json
+import time
 from pathlib import Path
 
 from .prepare import DEFAULT_PROJECT, ROOT, prepare
@@ -22,7 +24,8 @@ def parser():
                         help="auto uses CUDA or Metal when available, otherwise CPU")
     batch = sub.add_parser("batch", parents=[device], help="train one or both devices under one batch")
     batch.add_argument("--input-mode", choices=["gamepad", "keyboard", "both"])
-    batch.add_argument("--observation", choices=["state", "vision"])
+    batch.add_argument("--observation", choices=["state", "vision", "both"])
+    batch.add_argument("--jobs", type=int, choices=(1, 2, 4))
     batch.add_argument("--baseline-batch", type=Path)
     batch.add_argument("--method", choices=METHODS)
     batch.add_argument("--seed", type=int)
@@ -34,7 +37,8 @@ def parser():
     batch.add_argument("--resume", type=Path, help="resume an existing batch directory")
 
     start = sub.add_parser("start", parents=[device], help="show the training panel, then train or check")
-    start.add_argument("--observation", choices=["state", "vision"])
+    start.add_argument("--observation", choices=["state", "vision", "both"])
+    start.add_argument("--jobs", type=int, choices=(1, 2, 4))
     start.add_argument("--input-mode", choices=["gamepad", "keyboard", "both"])
     start.add_argument("--method", choices=METHODS)
     start.add_argument("--seed", type=int)
@@ -73,6 +77,7 @@ def parser():
     source.add_argument("--t0", action="store_true")
     ev.add_argument("--split", choices=["validation", "test"], default="validation")
     ev.add_argument("--episodes", type=int)
+    ev.add_argument("--workers", type=int, help="Number of parallel validation environments")
     ev.add_argument("--output", type=Path, required=True)
     ev.add_argument("--paired-t0", action="store_true")
     export = sub.add_parser("export")
@@ -96,10 +101,10 @@ def launch_batch(args, cfg, project):
     modes = (("keyboard", "gamepad") if args.input_mode == "both"
              else (args.input_mode,) if args.input_mode else None)
     if args.resume:
-        if (any(value is not None for value in (args.config, args.project, args.runs, args.method, args.seed, args.bc_batch, args.baseline_batch, args.observation))
+        if (any(value is not None for value in (args.config, args.project, args.runs, args.method, args.seed, args.bc_batch, args.baseline_batch))
                 or args.pilot):
             raise ValueError("--resume uses the existing batch configuration")
-        run_batch(args.resume, args.device, modes)
+        run_batch(args.resume, args.device, modes, observation=args.observation, jobs=args.jobs)
         return
     seed = args.seed if args.seed is not None else (7 if args.pilot else 11)
     if seed < 0:
@@ -109,15 +114,14 @@ def launch_batch(args, cfg, project):
     if args.bc_batch and method != "m2_bc_ppo":
         raise ValueError("--bc-batch is only used by m2_bc_ppo")
     batch = create_batch(args.runs or ROOT / "runs", cfg, project, method, seed,
-                         modes or (cfg["input_mode"],), pilot=args.pilot, bc_batch=args.bc_batch, baseline_batch=args.baseline_batch)
+                         modes or (cfg["input_mode"],), pilot=args.pilot, bc_batch=args.bc_batch, baseline_batch=args.baseline_batch,
+                         jobs=args.jobs, inherit_baseline_width=bool(args.baseline_batch and args.config is None))
     run_batch(batch, args.device)
 
 
 def command_config(args):
     from .scenarios import config
-    cfg = config(args.config)
-    if args.observation:
-        cfg["observation"] = args.observation
+    cfg = config(args.config, observation=args.observation)
     if args.input_mode:
         cfg["input_mode"] = args.input_mode
     return cfg
@@ -142,7 +146,7 @@ def main():
         args.device = training_device(args.device)
     if args.command == "batch":
         from .scenarios import config
-        cfg = config(args.config)
+        cfg = {} if args.resume else config(args.config, observation=args.observation)
         try:
             launch_batch(args, cfg, project)
         except ValueError as error:
@@ -187,6 +191,8 @@ def main():
         spec = read_run(args.run)
         if spec["method"] == "m0_bc" or spec["pilot"] or spec["branch"] or not (args.run / "complete.json").exists():
             raise ValueError("A branch starts at the completed main PPO budget")
+        if json.loads((args.run / "complete.json").read_text())["decisions"] != spec["cfg"]["updates"][-1] * spec["cfg"]["rollout"]:
+            raise ValueError("History and comparison branches require the full main PPO budget")
         run = args.run / "branches" / args.opponents
         initialize(run, spec["cfg"], spec["project"], spec["method"], spec["seed"], spec["data"],
                    branch=args.opponents, parent=args.run)
@@ -199,7 +205,7 @@ def main():
         from .train import export_run
         export_run(args.run, args.output, args.checkpoint)
     elif args.command == "evaluate":
-        from .evaluate import evaluate, write_evaluation
+        from .evaluate import DEFAULT_VALIDATION_BLOCK_SIZE, evaluate, write_evaluation
         cfg = command_config(args)
         predict, control = None, "expert"
         if args.run:
@@ -222,20 +228,34 @@ def main():
             raise ValueError("Requested observation differs from the saved policy")
         if args.input_mode and cfg["input_mode"] != args.input_mode:
             raise ValueError("Requested device differs from the saved policy")
+        if args.workers is not None:
+            if args.workers < 1:
+                raise ValueError("--workers must be positive")
+            cfg = dict(cfg, validation_workers=args.workers)
+            cfg.setdefault("validation_block_size", DEFAULT_VALIDATION_BLOCK_SIZE)
         count = args.episodes if args.episodes is not None else (800 if args.split == "test" else cfg["validation_episodes"])
-        rows = evaluate(cfg, project, control, predict, args.split, count)
+        started = time.perf_counter()
+        usage = {}
+        rows = evaluate(cfg, project, control, predict, args.split, count, usage=usage)
+        case_seconds = time.perf_counter() - started
         baseline = evaluate(cfg, project, "expert", None, args.split, count) if args.paired_t0 else None
         from .evaluate import pace_report, straight_checks
         from .scenarios import COURSES
         straights = (straight_checks(cfg, project, predict) if predict and control == "policy" and
                      args.split == "validation" and cfg.get("straight_validation", False) else None)
         pace = None
+        extra = list(baseline or []) + list(straights or [])
         if cfg.get("pace_gate") and predict:
             teacher = baseline or evaluate(dict(cfg, observation="state"), project, "expert", None,
                                            args.split, count, solo_only=True)
+            if baseline is None:
+                extra.extend(teacher)
             timed = "max_flying_ratio" in cfg["pace_gate"]
             pace = pace_report(rows, teacher, cfg["pace_gate"], expected_tracks=COURSES[args.split] if timed else None, straights=straights)
-        write_evaluation(args.output, rows, baseline, straights, pace)
+        timing = dict(seconds=time.perf_counter() - started, case_seconds=case_seconds, episodes=len(rows),
+                      decisions=sum(r["decisions"] for r in rows), workers=usage["workers"],
+                      total_episodes=len(rows) + len(extra), total_decisions=sum(r["decisions"] for r in rows + extra))
+        write_evaluation(args.output, rows, baseline, straights, pace, timing=timing)
 
 
 if __name__ == "__main__":

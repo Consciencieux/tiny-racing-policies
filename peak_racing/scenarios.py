@@ -20,9 +20,18 @@ TASKS = {
 VALIDATION_GROUPS = ("solo", "duel", "four", "recovery")
 
 
-def config(path=None):
+def config(path=None, *, observation=None):
     with Path(path or ROOT / "experiment.toml").open("rb") as file:
         cfg = tomllib.load(file)
+    if observation is not None:
+        cfg["observation"] = observation
+    widths = cfg["envs"]
+    if not isinstance(widths, dict):
+        widths = dict(state=widths, vision=widths)
+    if set(widths) != {"state", "vision"} or any(type(n) is not int or n < 1 or cfg["rollout"] % n for n in widths.values()):
+        raise ValueError("envs must specify positive state and vision widths that divide rollout")
+    kind = cfg.get("observation", "state")
+    cfg["envs"] = widths if kind == "both" else widths[kind]
     cfg.setdefault("input_mode", "gamepad")
     if cfg["input_mode"] not in ("keyboard", "gamepad"):
         raise ValueError("Expected keyboard or gamepad input")
@@ -38,8 +47,17 @@ def config(path=None):
     if gate and not (0 < gate["min_launch_ratio"] <= 1 and gate["max_lap_ratio"] >= 1
                      and 0 < gate["min_clean_lap_fraction"] <= 1):
         raise ValueError("Invalid pace gate thresholds")
+    for name in ("sampling_env_budget", "validation_workers", "validation_block_size", "ppo_full_every", "bc_full_every", "validation_interval"):
+        if type(cfg.get(name, 1)) is not int or cfg.get(name, 1) < 1:
+            raise ValueError(f"{name} must be a positive integer")
+    for name in ("adaptive_m2", "vision_shared_encoder"):
+        if type(cfg.get(name, False)) is not bool:
+            raise ValueError(f"{name} must be true or false")
+    target = cfg.get("stop_clean_pass_rate")
+    if target is not None and not (type(target) in (int, float) and 0 < target <= 1 and gate):
+        raise ValueError("stop_clean_pass_rate needs a pace gate and a fraction in (0,1]")
     batch = cfg["ppo"]["batch_size"]
-    if cfg["envs"] <= 0 or cfg["rollout"] % cfg["envs"] or cfg["rollout"] % batch:
+    if cfg["rollout"] % batch:
         raise ValueError("rollout must be divisible by envs and batch_size")
     for key in ("updates", "pilot_updates"):
         a, b, c = cfg[key]
@@ -142,12 +160,16 @@ class Sampler:
         self.group = None
         self.weak_corners = []
         self.pace_ready = not bool(cfg.get("pace_gate"))
+        self.fast_track = False
+
+    def active_stage(self):
+        stage = self.stages[self.stage]
+        if self.fast_track and stage in ("basic", "speed", "traffic"):
+            return "traffic" if self.pace_ready else "speed"
+        return "speed" if stage in ("traffic", "branch") and not self.pace_ready else stage
 
     def sample(self, control):
-        stage = self.stages[self.stage]
-        if stage in ("traffic", "branch") and not self.pace_ready:
-            stage = "speed"
-        mix = self.cfg["mix"][stage]
+        mix = self.cfg["mix"][self.active_stage()]
         total = sum(self.counts.values()) + 1
         self.group = max(mix, key=lambda g: total * mix[g] - self.counts.get(g, 0))
         seed = int(self.rng.integers(2**31))
@@ -162,27 +184,34 @@ class Sampler:
         self.counts[self.group] = self.counts.get(self.group, 0) + 1
         self.steps += 1
         if self.stage + 1 < len(self.stages) and self.steps == self.ends[self.stage]:
+            previous = self.active_stage()
             self.stage += 1
+            if self.fast_track and self.active_stage() == previous:
+                return False
             self.counts = {}
             return True
         return False
 
-    def set_pace_ready(self, ready, weak_corners=None):
+    def set_pace_ready(self, ready, weak_corners=None, fast_track=None):
+        previous = self.active_stage()
+        if fast_track is not None:
+            self.fast_track = fast_track
         if weak_corners is not None:
             self.weak_corners = weak_corners
-        if self.pace_ready != ready:
+        self.pace_ready = ready
+        if self.active_stage() != previous:
             self.counts = {}
             if self.group is not None:
                 self.counts[self.group] = 0
-        self.pace_ready = ready
 
     def state(self):
-        return dict(steps=self.steps, stage=self.stage, counts=self.counts, pace_ready=self.pace_ready, weak_corners=self.weak_corners, rng=self.rng.bit_generator.state)
+        return dict(steps=self.steps, stage=self.stage, counts=self.counts, pace_ready=self.pace_ready, fast_track=self.fast_track, weak_corners=self.weak_corners, rng=self.rng.bit_generator.state)
 
     def restore(self, state):
         self.steps, self.stage, self.counts = state["steps"], state["stage"], state["counts"]
         self.pace_ready = state.get("pace_ready", self.pace_ready)
         self.weak_corners = state.get("weak_corners", [])
+        self.fast_track = state.get("fast_track", False)
         self.rng.bit_generator.state = state["rng"]
 
 

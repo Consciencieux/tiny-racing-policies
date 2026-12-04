@@ -8,13 +8,14 @@ import unicodedata
 from pathlib import Path
 from types import SimpleNamespace
 
-LABELS = {"observation": "观测", "input_mode": "车手", "method": "方法", "device": "设备"}
+LABELS = {"observation": "观测", "input_mode": "车手", "method": "方法", "device": "设备", "jobs": "同时训练"}
 TEXTS = {
     "state": "256 维数值",
     "vision": "纯视觉画面",
     "keyboard": "键盘",
     "gamepad": "手柄",
     "both": "键盘 + 手柄",
+    "1": "1 个车手", "2": "2 个车手", "4": "4 个车手",
     "m0_bc": "M0 从示范克隆",
     "m1_ppo": "M1 从零开始 PPO",
     "m2_bc_ppo": "M2 示范后微调",
@@ -25,12 +26,14 @@ TEXTS = {
     "cpu": "CPU",
 }
 HINTS = {
-    "observation": {"state": "256 维读取车辆状态", "vision": "只读取追尾画面"},
+    "observation": {"state": "256 维读取车辆状态", "vision": "只读取追尾画面", "both": "两种观测各自训练模型"},
     "input_mode": {
         "keyboard": "键盘输入分开训练，用按键序列开车",
         "gamepad": "手柄输入分开训练，用连续转向和踏板",
-        "both": "两种输入分开训练，同批次依次执行",
+        "both": "同一批次分别训练键盘和手柄车手",
     },
+    "jobs": {"auto": "按车手数量和采样环境预算安排并行", "1": "逐个完成车手训练",
+             "2": "最多两个车手同时训练", "4": "最多四个车手同时训练"},
     "method": {
         "m0_bc": "直接克隆示范动作，通常在 PPO 之前运行",
         "m1_ppo": "不读示范，从随机策略开始学习",
@@ -65,22 +68,32 @@ def accelerators():
 
 
 def methods_for(observation):
-    return [m for m in METHOD_VALUES if m != "m3_residual_ppo" or observation != "vision"]
+    return [m for m in METHOD_VALUES if m != "m3_residual_ppo" or observation == "state"]
 
 
 def rows_for(selected, devices):
     """Rows shown in the panel. A row with a single choice is hidden."""
     rows = [
-        ("observation", ["state", "vision"]),
+        ("observation", ["state", "vision", "both"]),
         ("input_mode", ["keyboard", "gamepad", "both"]),
         ("method", methods_for(selected["observation"])),
     ]
+    count = (2 if selected["observation"] == "both" else 1) * (2 if selected["input_mode"] == "both" else 1)
+    if count > 1:
+        rows.append(("jobs", ["auto", "1", "2"] + (["4"] if count == 4 else [])))
     if len(devices) > 1:
         rows.append(("device", devices))
     return rows
 
 
+def choice_text(key, value):
+    return "数值 + 纯视觉" if key == "observation" and value == "both" else TEXTS[value]
+
+
 def keep_valid(selected):
+    options = dict(rows_for(selected, []))
+    if selected.get("jobs") not in options.get("jobs", ()):
+        selected["jobs"] = "auto"
     if selected["method"] not in methods_for(selected["observation"]):
         selected["method"] = "m2_bc_ppo"
 
@@ -101,7 +114,7 @@ def draw(selected, devices, current):
         chosen = values.index(selected[key])
         left = "<" if chosen > 0 else " "
         right = ">" if chosen < len(values) - 1 else " "
-        line = f"  {' ' if index != current else '>'} {pad(LABELS[key], label_width)}  {left} {TEXTS[values[chosen]]} {right}"
+        line = f"  {' ' if index != current else '>'} {pad(LABELS[key], label_width)}  {left} {choice_text(key, values[chosen])} {right}"
         if index == current:
             line = "\x1b[36m" + line + "\x1b[0m"
         lines.append(line)
@@ -152,10 +165,10 @@ def plain_panel(selected, devices):
     while index < len(rows_for(selected, devices)):
         key, values = rows_for(selected, devices)[index]
         index += 1
-        print(f"{LABELS[key]}：" + " / ".join(f"{i + 1} {TEXTS[v]}" for i, v in enumerate(values)))
+        print(f"{LABELS[key]}：" + " / ".join(f"{i + 1} {choice_text(key, v)}" for i, v in enumerate(values)))
         while True:
             current = values.index(selected[key])
-            answer = input(f"选择 1-{len(values)}（回车保留 {TEXTS[values[current]]}）").strip()
+            answer = input(f"选择 1-{len(values)}（回车保留 {choice_text(key, values[current])}）").strip()
             if answer == "":
                 break
             if answer.isdigit() and 1 <= int(answer) <= len(values):
@@ -244,6 +257,7 @@ def start(args):
         "observation": args.observation or "state",
         "input_mode": args.input_mode or "gamepad",
         "method": args.method or "m2_bc_ppo",
+        "jobs": str(args.jobs) if args.jobs else "auto",
         "device": resolve_device(args.device, devices),
     }
     if args.choose and not args.resume:
@@ -259,11 +273,11 @@ def start(args):
     if args.resume:
         print("继续训练")
         print(f"  批次  {Path(args.resume)}")
-        print(f"  车手  {TEXTS[selected['input_mode']]}")
+        print(f"  车手  {TEXTS[args.input_mode] if args.input_mode else '批次中的全部车手'}")
         print(f"  设备  {device}")
     else:
         print("本次训练")
-        print(f"  观测  {TEXTS[selected['observation']]}")
+        print(f"  观测  {choice_text('observation', selected['observation'])}")
         print(f"  车手  {TEXTS[selected['input_mode']]}")
         print(f"  方法  {TEXTS[selected['method']]}")
         print(f"  设备  {device}")
@@ -274,9 +288,7 @@ def start(args):
         if args.baseline_batch:
             print(f"  对照批次  {args.baseline_batch}")
 
-    cfg = config(args.config)
-    if not args.resume:
-        cfg["observation"] = selected["observation"]
+    cfg = {} if args.resume else config(args.config, observation=selected["observation"])
 
     project = Path(args.project or DEFAULT_PROJECT)
     if not args.resume and not (project / "simulation.json").exists():
@@ -288,9 +300,12 @@ def start(args):
         from .check import check
 
         modes = ["keyboard", "gamepad"] if selected["input_mode"] == "both" else [selected["input_mode"]]
-        for mode in modes:
-            print(f"\n检查模拟器：{TEXTS[mode]}")
-            check(dict(cfg, input_mode=mode), project, device)
+        observations = ("state", "vision") if selected["observation"] == "both" else (selected["observation"],)
+        for obs in observations:
+            check_cfg = config(args.config, observation=obs)
+            for mode in modes:
+                print(f"\n检查模拟器：{TEXTS[obs]} / {TEXTS[mode]}")
+                check(dict(check_cfg, input_mode=mode), project, device)
         return
 
     request = SimpleNamespace(
@@ -298,8 +313,9 @@ def start(args):
         config=args.config, project=args.project, runs=args.runs,
         method=None if args.resume else selected["method"],
         seed=args.seed, bc_batch=args.bc_batch, baseline_batch=args.baseline_batch,
-        observation=None if args.resume else selected["observation"],
-        pilot=args.pilot, input_mode=selected["input_mode"], device=device)
+        observation=args.observation if args.resume else selected["observation"],
+        jobs=None if selected["jobs"] == "auto" else int(selected["jobs"]),
+        pilot=args.pilot, input_mode=args.input_mode if args.resume else selected["input_mode"], device=device)
     try:
         cli.launch_batch(request, cfg, project)
     except ValueError as error:

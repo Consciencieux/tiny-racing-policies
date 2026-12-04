@@ -120,9 +120,9 @@ class RacingEnv(gym.Env):
     def set_pool(self, paths, weak):
         self.pool, self.weak = paths, weak
 
-    def set_pace_ready(self, ready, weak_corners=None):
+    def set_pace_ready(self, ready, weak_corners=None, fast_track=None):
         if self.sampler is not None:
-            self.sampler.set_pace_ready(ready, weak_corners)
+            self.sampler.set_pace_ready(ready, weak_corners, fast_track)
 
     def sampler_state(self):
         if self.sampler is None:

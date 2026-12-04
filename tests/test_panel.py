@@ -29,6 +29,16 @@ class PanelContracts(unittest.TestCase):
         keep_valid(selected)
         self.assertEqual(selected["method"], "m2_bc_ppo")
 
+    def test_resume_without_filters_runs_the_entire_batch(self):
+        from peak_racing.__main__ import parser
+        from peak_racing.panel import start
+        args = parser().parse_args(["start", "--resume", "batch", "--device", "cpu"])
+        with patch("peak_racing.__main__.launch_batch") as launch:
+            start(args)
+        request = launch.call_args.args[0]
+        self.assertIsNone(request.input_mode)
+        self.assertIsNone(request.observation)
+
     def test_unavailable_device_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "Metal"):
             resolve_device("mps", ["auto", "cuda", "cpu"])
