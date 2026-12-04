@@ -27,20 +27,32 @@ def read_simulation(project):
 def godot_binary():
     configured = os.getenv("GODOT_BIN")
     if configured:
-        return configured
+        return _training_godot(configured)
     found = shutil.which("godot") or shutil.which("godot4")
     if found:
-        return found
+        return _training_godot(found)
     candidates = [
         Path("/Applications/Godot_mono.app/Contents/MacOS/Godot"),
         Path("/Applications/Godot.app/Contents/MacOS/Godot"),
+        Path(r"D:\Program Files\Godot_v4.7.2-stable_mono_win64\Godot_v4.7.2-stable_mono_win64.exe"),
+        Path(r"C:\Program Files\Godot_v4.7.2-stable_mono_win64\Godot_v4.7.2-stable_mono_win64.exe"),
         Path(r"D:\Program Files\Godot_v4.7.2-stable_mono_win64\Godot_v4.7.2-stable_mono_win64_console.exe"),
         Path(r"C:\Program Files\Godot_v4.7.2-stable_mono_win64\Godot_v4.7.2-stable_mono_win64_console.exe"),
     ]
     for path in candidates:
         if path.exists():
-            return str(path)
+            return _training_godot(path)
     return "godot"
+
+
+def _training_godot(path):
+    """Use the windowed executable so a training subprocess does not take the console."""
+    candidate = Path(path)
+    if candidate.name.endswith("_console.exe"):
+        windowed = candidate.with_name(candidate.name.replace("_console.exe", ".exe"))
+        if windowed.exists():
+            return str(windowed)
+    return str(candidate)
 
 
 def find_peak_racing():

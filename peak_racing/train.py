@@ -494,6 +494,7 @@ def train_bc(run, spec, device, resume):
             checkpoint(model, run, "latest")
         elapsed_before = getattr(model, "active_seconds", 0.) if resume else 0.
         while model.epoch < cfg["bc_epochs"] and model.bad_epochs < cfg["bc_patience"]:
+            show_progress(model.epoch, cfg["bc_epochs"], "行为克隆")
             model.policy.set_training_mode(True)
             start = time.perf_counter()
             total_loss = 0.
@@ -632,7 +633,9 @@ def train_ppo(run, spec, device, resume):
     pretraining_report = None
     timer_start = time.perf_counter()
     elapsed_before = getattr(model, "active_seconds", 0.) if resume else 0.
-    print(f"启动 {cfg['envs']} 个环境", flush=True)
+    goal = offset + length
+    done = model.num_timesteps // cfg["rollout"] if model is not None else offset
+    show_progress(done, goal, f"启动 {cfg['envs']} 个环境")
     env = TimedVector(make_vector(spec, model.worker_states if model is not None and resume else None))
     try:
         if model:

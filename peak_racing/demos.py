@@ -17,29 +17,36 @@ def collect(cfg, project, output, target):
     output.mkdir(parents=True, exist_ok=False)
     sampler = Sampler(cfg, cfg["demo_seed"], ["demos"], [target])
     vision = cfg.get("observation") == "vision"
+    from .train import end_progress, show_progress
+
     records = []
     frames = 0
     started = time.perf_counter()
-    with RacingEnv(cfg, project, "expert", sampler) as env:
-        # Finish the last episode, so a trajectory is never split at the budget boundary.
-        while frames < target or len(records) < 2:
-            obs, _ = env.reset()
-            observations, actions = [], []
-            while True:
-                observations.append(obs[-3:].copy() if vision else obs)
-                obs, _, terminated, truncated, info = env.step(env.neutral_action)
-                actions.append(info["player_input"])
-                if terminated or truncated:
-                    break
-            idx = len(records)
-            name = f"episode_{idx:05d}.npz"
-            if vision:
-                np.save(output / f"frames_{idx:05d}.npy", np.stack(observations))
-            np.savez_compressed(output / name, obs=np.empty(0) if vision else np.asarray(observations, np.float32),
-                                player_input=np.asarray(actions, np.float32), step=np.arange(len(actions)))
-            records.append(dict(episode_id=idx, file=name, scenario_id=env.scenario["seed"],
-                                scenario=env.scenario, success=info["success"], contacts=info["contacts"], steps=len(actions), end_reason=info["end_reason"]))
-            frames += len(actions)
+    show_progress(0, target, "启动模拟器")
+    try:
+        with RacingEnv(cfg, project, "expert", sampler) as env:
+            # Finish the last episode, so a trajectory is never split at the budget boundary.
+            while frames < target or len(records) < 2:
+                obs, _ = env.reset()
+                observations, actions = [], []
+                while True:
+                    observations.append(obs[-3:].copy() if vision else obs)
+                    obs, _, terminated, truncated, info = env.step(env.neutral_action)
+                    actions.append(info["player_input"])
+                    if terminated or truncated:
+                        break
+                idx = len(records)
+                name = f"episode_{idx:05d}.npz"
+                if vision:
+                    np.save(output / f"frames_{idx:05d}.npy", np.stack(observations))
+                np.savez_compressed(output / name, obs=np.empty(0) if vision else np.asarray(observations, np.float32),
+                                    player_input=np.asarray(actions, np.float32), step=np.arange(len(actions)))
+                records.append(dict(episode_id=idx, file=name, scenario_id=env.scenario["seed"],
+                                    scenario=env.scenario, success=info["success"], contacts=info["contacts"], steps=len(actions), end_reason=info["end_reason"]))
+                frames += len(actions)
+                show_progress(min(frames, target), target, f"{len(records)} 回合")
+    finally:
+        end_progress()
     rng = np.random.default_rng(cfg["demo_seed"])
     holdout = set(rng.permutation(len(records))[:max(1, round(len(records) * 0.1))])
     for row in records:

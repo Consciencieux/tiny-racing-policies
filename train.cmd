@@ -1,6 +1,7 @@
 @echo off
 cd /d "%~dp0"
 set PYTHONUTF8=1
+set PYTHONUNBUFFERED=1
 
 where uv >nul 2>nul
 if not errorlevel 1 (
