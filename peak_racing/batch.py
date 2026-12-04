@@ -9,7 +9,7 @@ from datetime import datetime
 from pathlib import Path
 
 import torch
-from filelock import FileLock
+from filelock import FileLock, Timeout
 
 from . import demos, train
 from .models import model_name
@@ -148,6 +148,57 @@ def persist_driver(batch, key, saved):
         train.save_json(path, spec)
 
 
+def driver_finished(batch, spec, key):
+    """A driver is finished once its run completed and the model package was exported."""
+    driver = spec["devices"][key]
+    obs = driver.get("observation", spec.get("cfg", {}).get("observation", "state"))
+    mode = driver.get("input_mode", key)
+    exported = model_folder(spec, obs, mode) / "policy.onnx"
+    compared = not driver.get("baseline") or (Path(batch) / key / "comparison.json").is_file()
+    return (Path(batch) / key / "complete.json").is_file() and exported.is_file() and compared
+
+
+def latest_batch(root):
+    """Return the newest batch directory and its experiment, ignoring other run folders."""
+    root = Path(root)
+    if not root.is_dir():
+        return None
+    found = []
+    for path in root.iterdir():
+        manifest = path / "experiment.json"
+        if not manifest.is_file():
+            continue
+        try:
+            spec = json.loads(manifest.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if "batch_id" not in spec or "devices" not in spec:
+            continue
+        found.append((manifest.stat().st_mtime, path, spec))
+    if not found:
+        return None
+    _, path, spec = max(found, key=lambda item: item[0])
+    return path, spec
+
+
+def latest_unfinished(root):
+    pending = latest_batch(root)
+    if pending is None:
+        return None
+    path, spec = pending
+    if all(driver_finished(path, spec, key) for key in spec["devices"]):
+        return None
+    return pending
+
+
+def batch_running(batch):
+    try:
+        with FileLock(str(Path(batch) / ".batch.lock"), timeout=0):
+            return False
+    except Timeout:
+        return True
+
+
 def model_folder(spec, observation, mode):
     models = ROOT / "models"
     batch_id = spec["batch_id"]
@@ -246,8 +297,7 @@ def run_batch(batch, device, modes=None, *, observation=None, jobs=None):
             mode = driver.get("input_mode", key)
             if observation in (None, "both", obs) and (modes is None or mode in modes):
                 available.add((obs, mode))
-                if ((batch / key / "complete.json").is_file() and model_folder(spec, obs, mode).is_dir()
-                        and (not driver.get("baseline") or (batch / key / "comparison.json").is_file())):
+                if driver_finished(batch, spec, key):
                     print(f"{key} 已完成", flush=True)
                 else:
                     selected.append(key)

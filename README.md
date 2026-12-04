@@ -48,7 +48,7 @@ uv run python -m unittest discover -s tests
 
 ## 启动训练批次
 
-双击 [train.cmd](train.cmd)（Linux 和 macOS 用 `./train.sh`）打开设置面板，用方向键选择观测、车手、训练方法、同时训练的车手数和计算设备，回车开始训练。面板默认选中 256 维数值、手柄和示范预训练后 PPO 微调（`m2_bc_ppo`），种子为 11。带参数运行会跳过面板，把参数当成面板的初始选中值。
+双击 [train.cmd](train.cmd)（Linux 和 macOS 用 `./train.sh`）打开设置面板，用方向键选择观测、车手、训练方法、同时训练的车手数和计算设备，回车开始训练。最近一次训练已经完成并导出模型时，直接开始新的一批。最近一次还没完成时，先询问是接着训练，还是开始新的。面板默认选中 256 维数值、手柄和示范预训练后 PPO 微调（`m2_bc_ppo`），种子为 11。带参数运行会跳过面板，把参数当成面板的初始选中值。
 
 ```sh
 uv run python -m peak_racing start --observation state --input-mode keyboard --pilot --seed 7

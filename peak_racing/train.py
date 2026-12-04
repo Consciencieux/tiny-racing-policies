@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 import sys
+import warnings
 from pathlib import Path
 import pickle
 import platform
@@ -138,6 +139,8 @@ def checkpoint(model, run, name):
 
 
 _progress_width = 0
+_progress_line = ""
+_progress_pinned = False
 
 
 def _display_width(text):
@@ -153,32 +156,74 @@ def _bar(ratio, width=28):
     return "#" * (filled - 1) + ">" + "-" * (width - filled)
 
 
+def _write_log(text):
+    path = os.environ.get("PEAK_RACING_LOG")
+    if path:
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write(text + "\n")
+
+
 def show_progress(current, total, detail):
-    """Refresh one console line. A pipe still receives a full line per change."""
-    global _progress_width
+    """Refresh one console line. A pipe or a parallel driver still receives a full line per change."""
+    global _progress_width, _progress_line, _progress_pinned
     ratio = 0 if total <= 0 else min(1.0, current / total)
     line = f"{current}/{total} [{_bar(ratio)}] {ratio * 100:5.1f}%  {detail}"
     stream = sys.stdout
     label = os.environ.get("PEAK_RACING_DRIVER")
     if label:
         line = f"[{label}] {line}"
+    _progress_line = line
     if stream.isatty() and not label:
         width = _display_width(line)
-        print("\r" + line + " " * max(0, _progress_width - width), end="", flush=True)
+        pad = " " * max(0, _progress_width - width)
+        stream.write("\r" + line + pad)
+        stream.flush()
         _progress_width = width
+        _progress_pinned = True
     else:
+        if _progress_pinned:
+            stream.write("\n")
+            stream.flush()
+        _progress_pinned = False
+        _progress_width = 0
         print(line, flush=True)
-    path = os.environ.get("PEAK_RACING_LOG")
-    if path:
-        with open(path, "a", encoding="utf-8") as handle:
-            handle.write(line + "\n")
+    _write_log(line)
+
+
+def log(message):
+    """Print a log line above the pinned progress bar, then draw the bar again."""
+    text = str(message).rstrip("\n")
+    stream = sys.stdout
+    if _progress_pinned:
+        pad = " " * max(0, _progress_width - _display_width(_progress_line))
+        stream.write("\r" + _progress_line + pad + "\n")
+        stream.write(text + "\n")
+        stream.write("\r" + _progress_line + pad)
+        stream.flush()
+    else:
+        print(text, flush=True)
+    _write_log(text)
 
 
 def end_progress():
-    global _progress_width
-    if _progress_width and sys.stdout.isatty():
-        print(flush=True)
+    global _progress_width, _progress_line, _progress_pinned
+    if _progress_pinned:
+        sys.stdout.write("\n")
+        sys.stdout.flush()
+    _progress_pinned = False
     _progress_width = 0
+    _progress_line = ""
+
+
+def _show_warning(message, category, filename, lineno, file=None, line=None):
+    text = warnings.formatwarning(message, category, filename, lineno, line).rstrip()
+    if file is not None and file not in (sys.stderr, sys.stdout):
+        file.write(text + "\n")
+        return
+    log(text)
+
+
+warnings.showwarning = _show_warning
 
 
 def metrics(run, row, *, filename="metrics.csv"):
@@ -425,7 +470,7 @@ def _assess(run, spec, model: TrainedPPO, update, kind, stack):
                 model.corner_probe_index = slot + 1
                 corner_practice = dict(episodes=probes, comparisons=model.corner_history, weak_corners=model.weak_corners)
         model.pace_ready = pace["ready"]
-        print("配速验证 " + ("达标 " if model.pace_ready else "继续基础驾驶 ") + str(pace["tracks"]), flush=True)
+        log("配速验证 " + ("达标 " if model.pace_ready else "继续基础驾驶 ") + str(pace["tracks"]))
     score = driving_score(rows, straights, pace)
     report_timing = timing(rows)
     report_timing["reused_quick_episodes"] = len(cases) - len(remaining)

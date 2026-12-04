@@ -238,6 +238,68 @@ def resolve_device(requested, devices):
     return requested
 
 
+def _last_field(path, field):
+    import csv
+
+    if not path.is_file():
+        return None
+    with path.open(encoding="utf-8", newline="") as handle:
+        rows = list(csv.DictReader(handle))
+    return rows[-1].get(field) if rows else None
+
+
+def describe_progress(batch, spec):
+    from .batch import driver_finished
+
+    cfg = spec.get("cfg", {})
+    bc_total = cfg.get("bc_epochs", 30)
+    updates = cfg.get("updates") or [0]
+    ppo_total = updates[-1]
+    lines = []
+    for key, driver in spec["devices"].items():
+        obs = TEXTS.get(driver.get("observation", "state"), driver.get("observation", ""))
+        mode = TEXTS.get(driver.get("input_mode", key), key)
+        name = f"{obs} / {mode}"
+        if driver_finished(batch, spec, key):
+            lines.append(f"{name}  已完成")
+            continue
+        update = _last_field(batch / key / "metrics.csv", "update")
+        epoch = _last_field(batch / "pretraining" / key / "metrics.csv", "epoch")
+        if update is not None:
+            lines.append(f"{name}  微调 {update}/{ppo_total}")
+        elif epoch is not None:
+            lines.append(f"{name}  行为克隆 {epoch}/{bc_total}")
+        elif (batch / "demonstrations" / key / "manifest.json").is_file():
+            lines.append(f"{name}  示范已采集")
+        else:
+            lines.append(f"{name}  尚未开始")
+    return lines
+
+
+def ask_resume(batch, spec):
+    """Ask whether to continue the newest unfinished batch. Enter continues."""
+    print()
+    print("有一次训练还没完成")
+    print(f"  批次  {batch}")
+    for line in describe_progress(batch, spec):
+        print(f"  {line}")
+    print()
+    print("  [Enter] 接着训练    [N] 开始新的训练    [Esc] 取消")
+    if not sys.stdin.isatty():
+        return "new"
+    if os.name == "nt":
+        import msvcrt
+
+        key = msvcrt.getwch()
+    else:
+        key = sys.stdin.readline()
+    if key in ("\x1b",):
+        return "cancel"
+    if key.lower().startswith("n"):
+        return "new"
+    return "resume"
+
+
 def start(args):
     for stream in (sys.stdout, sys.stderr):
         reconfigure = getattr(stream, "reconfigure", None)
@@ -260,7 +322,26 @@ def start(args):
         "jobs": str(args.jobs) if args.jobs else "auto",
         "device": resolve_device(args.device, devices),
     }
-    if args.choose and not args.resume:
+    resume_path = Path(args.resume) if args.resume else None
+    offered = args.choose and resume_path is None and not any((args.pilot, args.check, args.bc_batch, args.baseline_batch))
+    if offered:
+        from .batch import batch_running, latest_unfinished
+        from .prepare import ROOT
+
+        pending = latest_unfinished(args.runs or ROOT / "runs")
+        if pending is not None:
+            batch, spec = pending
+            if batch_running(batch):
+                print(f"这次训练还在运行：{batch}")
+                print("先关掉那个窗口，再打开这里。")
+                return
+            answer = ask_resume(batch, spec)
+            if answer == "cancel":
+                print("已取消。")
+                return
+            if answer == "resume":
+                resume_path = batch
+    if args.choose and resume_path is None:
         enable_ansi()
         picked = run_panel(selected, devices)
         if picked is None:
@@ -270,9 +351,9 @@ def start(args):
     device = training_device(selected["device"])
 
     print()
-    if args.resume:
+    if resume_path:
         print("继续训练")
-        print(f"  批次  {Path(args.resume)}")
+        print(f"  批次  {resume_path}")
         print(f"  车手  {TEXTS[args.input_mode] if args.input_mode else '批次中的全部车手'}")
         print(f"  设备  {device}")
     else:
@@ -288,10 +369,10 @@ def start(args):
         if args.baseline_batch:
             print(f"  对照批次  {args.baseline_batch}")
 
-    cfg = {} if args.resume else config(args.config, observation=selected["observation"])
+    cfg = {} if resume_path else config(args.config, observation=selected["observation"])
 
     project = Path(args.project or DEFAULT_PROJECT)
-    if not args.resume and not (project / "simulation.json").exists():
+    if not resume_path and not (project / "simulation.json").exists():
         source = find_peak_racing()
         print(f"\n从 Peak Racing 构建训练工程：{source}")
         prepare(source, project)
@@ -309,13 +390,13 @@ def start(args):
         return
 
     request = SimpleNamespace(
-        resume=Path(args.resume) if args.resume else None,
+        resume=resume_path,
         config=args.config, project=args.project, runs=args.runs,
-        method=None if args.resume else selected["method"],
+        method=None if resume_path else selected["method"],
         seed=args.seed, bc_batch=args.bc_batch, baseline_batch=args.baseline_batch,
-        observation=args.observation if args.resume else selected["observation"],
+        observation=args.observation if resume_path else selected["observation"],
         jobs=None if selected["jobs"] == "auto" else int(selected["jobs"]),
-        pilot=args.pilot, input_mode=args.input_mode if args.resume else selected["input_mode"], device=device)
+        pilot=args.pilot, input_mode=args.input_mode if resume_path else selected["input_mode"], device=device)
     try:
         cli.launch_batch(request, cfg, project)
     except ValueError as error:

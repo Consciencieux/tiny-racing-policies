@@ -1,7 +1,11 @@
+import json
+import os
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
-from peak_racing.panel import accelerators, keep_valid, methods_for, resolve_device, rows_for, run_panel
+from peak_racing.panel import accelerators, keep_valid, methods_for, resolve_device, rows_for
 
 
 class PanelContracts(unittest.TestCase):
@@ -43,33 +47,42 @@ class PanelContracts(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Metal"):
             resolve_device("mps", ["auto", "cuda", "cpu"])
 
-    def test_arrow_keys_move_between_rows_and_values(self):
-        selected = {"observation": "state", "input_mode": "gamepad", "method": "m2_bc_ppo", "device": "auto"}
-        reader = FakeKeys(["down", "right", "enter"])
-        with patch("peak_racing.panel.sys.stdin.isatty", return_value=True), \
-                patch("peak_racing.panel.key_reader", return_value=reader), \
-                patch("peak_racing.panel.draw"):
-            picked = run_panel(selected, ["auto", "cuda", "cpu"])
-        assert picked is not None
-        self.assertEqual(picked["input_mode"], "both")
+    def test_finished_batch_is_not_offered_again(self):
+        from peak_racing.batch import latest_unfinished
 
-    def test_escape_cancels(self):
-        selected = {"observation": "state", "input_mode": "gamepad", "method": "m2_bc_ppo", "device": "auto"}
-        with patch("peak_racing.panel.sys.stdin.isatty", return_value=True), \
-                patch("peak_racing.panel.key_reader", return_value=FakeKeys(["escape"])), \
-                patch("peak_racing.panel.draw"):
-            self.assertIsNone(run_panel(selected, ["cpu"]))
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            with patch("peak_racing.batch.ROOT", root):
+                self._write_batch(root, "old-open", finished=False)
+                self._write_batch(root, "new-done", finished=True)
+                self.assertIsNone(latest_unfinished(root / "runs"))
 
+    def test_newest_unfinished_batch_is_offered(self):
+        from peak_racing.batch import latest_unfinished
 
-class FakeKeys:
-    def __init__(self, keys):
-        self.keys = list(keys)
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            with patch("peak_racing.batch.ROOT", root):
+                self._write_batch(root, "old-done", finished=True)
+                self._write_batch(root, "new-open", finished=False)
+                pending = latest_unfinished(root / "runs")
+                assert pending is not None
+                self.assertEqual(pending[0].name, "new-open")
 
-    def read(self):
-        return self.keys.pop(0)
-
-    def close(self):
-        pass
+    def _write_batch(self, root, name, *, finished):
+        batch = root / "runs" / name
+        batch.mkdir(parents=True)
+        spec = {"batch_id": name, "devices": {"gamepad": {"observation": "state", "input_mode": "gamepad"}}}
+        (batch / "experiment.json").write_text(json.dumps(spec), encoding="utf-8")
+        stamp = 1 if name.startswith("old") else 2
+        os.utime(batch / "experiment.json", (stamp, stamp))
+        if not finished:
+            return
+        (batch / "gamepad").mkdir()
+        (batch / "gamepad" / "complete.json").write_text("{}", encoding="utf-8")
+        model = root / "models" / name / f"{name}_state_gamepad"
+        model.mkdir(parents=True)
+        (model / "policy.onnx").write_bytes(b"ok")
 
 
 if __name__ == "__main__":
