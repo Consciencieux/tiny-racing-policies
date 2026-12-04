@@ -11,7 +11,15 @@
 
 键盘和手柄从第一个回合起分开训练。示范、训练、评估和历史对手都按输入设备匹配。
 
-开发文档见[开发约定](AGENTS.md)、[训练架构](docs/ARCHITECTURE.md)、[仓库结构](docs/STRUCTURE.md)和[待办](TODO.md)。
+## 文档
+
+| 文档 | 内容 |
+| --- | --- |
+| [开发约定](AGENTS.md) | 分支、文档同步和验证命令 |
+| [训练架构](docs/ARCHITECTURE.md) | 模块职责、数据流、课程、验证分层与选模 |
+| [配置参考](docs/CONFIG.md) | `experiment.toml` 各项的含义与取值约束 |
+| [仓库结构](docs/STRUCTURE.md) | 目录、源码入口和运行产物格式 |
+| [待办](TODO.md) | 尚未完成的工程欠账 |
 
 ## 准备环境
 
@@ -40,9 +48,7 @@ python3 -m venv .venv
 
 Windows 把 `.venv/bin/python` 换成 `.venv\Scripts\python`。后面的 `uv run python -m` 也可以换成这个解释器。更新依赖后重新导出 [requirements.txt](requirements.txt)，并保留文件开头的 `--extra-index-url`。
 
-`prepare` 从本地 Git 对象库读取发布提交，在 `.racing/player-world-v3` 中构建训练用工程。游戏仓库可以停在开发分支。训练场景直接调用游戏的车辆执行器、电脑车手和比赛规则。Python 通过本机 TCP 向每个独立 Godot 进程发送动作。若已有其他版本的工程，可用 `prepare --output` 指定新目录，并在采集、训练或检查时用 `--project` 选择它。示范集须用同一版本重新采集。
-
-`check` 在正式赛道和轻量赛道上检查车辆步进、历史观测、残差动作、终止与截断。模型初始化、检查点读写与 ONNX 批量推理由单元测试覆盖。
+`prepare` 从本地 Git 对象库读取发布提交，在 `.racing/player-world-v3` 中构建训练用工程；用 `--output` 可以建到别的目录。`check` 在正式赛道和轻量赛道上检查车辆步进、观测、残差动作与终止语义。两者都依赖本地游戏仓库，细节见[训练架构](docs/ARCHITECTURE.md#一次驾驶决策)。
 
 ```sh
 uv run python -m unittest discover -s tests
@@ -50,7 +56,7 @@ uv run python -m unittest discover -s tests
 
 ## 启动训练
 
-双击 [train.cmd](train.cmd)（Linux 和 macOS 用 `./train.sh`）打开设置面板，用方向键选择观测、车手、训练方法、同时训练的车手数和计算设备，回车开始训练。最近一次训练已经完成并导出模型时，直接开始新的一批；最近一次还没完成时，先询问是接着训练还是重新开始。面板默认选中 256 维数值、手柄、示范预训练后 PPO 微调（`m2_bc_ppo`）和种子 11。
+双击 [train.cmd](train.cmd)（Linux 和 macOS 用 `./train.sh`）打开设置面板，用方向键选择观测、车手、训练方法、同时训练的车手数和计算设备，回车开始训练。最近一次训练还没完成时，面板先询问是接着训练还是重新开始。默认选中 256 维数值、手柄、示范预训练后 PPO 微调（`m2_bc_ppo`）和种子 11。
 
 带参数运行直接按参数训练；再加 `--choose` 会先打开面板，把这些参数当成初始选中值。
 
@@ -62,9 +68,7 @@ uv run python -m peak_racing start --input-mode both --method m1_ppo --seed 11
 uv run python -m peak_racing start --observation both --input-mode both --jobs 4
 ```
 
-每次新训在 `runs/` 下创建一个带日期、方法和种子的批次目录，把共用的算法、种子、课程和预算写入 `experiment.json`。面板选择“数值 + 纯视觉”和“键盘 + 手柄”即可训练四个车手。并行档默认选“自动”，按选中的车手数最多启动四个独立训练进程；选择 2 时最多两名车手同时训练，空出位置后接着训练下一名；选择 1 时依次训练。每个车手单独采集示范、预训练、验证、保存检查点并导出。
-
-同一批次共享采样环境上限 `sampling_env_budget`（默认 8）。四名车手同时训练时每名分到 2 个采样环境，每次 PPO 更新仍各采集 4096 步。每个车手的完整验证依次执行，其他车手可以继续采样；验证环境数由 `validation_workers` 控制。批次目录、运行目录和模型包的布局见[仓库结构](docs/STRUCTURE.md#运行目录)，调度与验证机制见[训练架构](docs/ARCHITECTURE.md)。
+每次新训在 `runs/` 下创建一个批次目录，把共用配置写入 `experiment.json`。观测、车手和并行档的组合会展开成多个车手，每个车手单独采集示范、预训练、验证、保存检查点并导出。并行档为“自动”时按车手数启动训练进程，也可以指定 1、2 或 4。批次目录与模型包的结构见[仓库结构](docs/STRUCTURE.md#运行产物)，调度与验证机制见[训练架构](docs/ARCHITECTURE.md#启动与并行)。
 
 ## 续训
 
@@ -76,18 +80,18 @@ uv run python -m peak_racing start --resume '<批次路径>' --input-mode gamepa
 uv run python -m peak_racing start --check --input-mode both --device cpu
 ```
 
-也可以调用同一个批次入口：
+同一个入口也可以用 `batch` 调用：
 
 ```sh
 uv run python -m peak_racing batch --input-mode both --method m1_ppo --seed 11
 uv run python -m peak_racing batch --resume "<批次路径>"
 ```
 
-M2 批次自动复用设备、观测和单车课程配比相符的示范集，缺少时在批次内采集，并训练 M0。也可以用 `--bc-batch '<M0 批次路径>'` 选定同种子、同设备和同示范集的 M0 权重。`--baseline-batch` 指定已完成的同设备、同观测和同种子 M1 批次，从原策略和优化器继续训练，两组结果写入同一批次的 `comparison.json`，比较口径见[训练架构](docs/ARCHITECTURE.md#m2-对照与提前提速)。
+M2 批次自动复用设备、观测和单车课程配比相符的示范集，缺少时在批次内采集，并训练 M0。`--bc-batch '<M0 批次路径>'` 可以指定同种子、同设备和同示范集的 M0 权重。`--baseline-batch` 指定已完成的同设备、同观测和同种子 M1 批次，从原策略和优化器继续训练，两组结果比较口径见[训练架构](docs/ARCHITECTURE.md#m2-对照与提前提速)。
 
 ## 示范与研究命令
 
-下列命令不经批次调度，按「观测 / 输入设备 / 方法 / 种子」各建一个运行目录，目录布局见[仓库结构](docs/STRUCTURE.md#研究运行目录)。它们用于正式实验矩阵和历史对手，日常训练用上面的 `start`。
+下列命令不经批次调度，按「观测 / 输入设备 / 方法 / 种子」各建一个运行目录，布局见[仓库结构](docs/STRUCTURE.md#运行产物)。它们用于正式实验矩阵和历史对手，日常训练用上面的 `start`。
 
 ```sh
 uv run python -m peak_racing demos
@@ -100,11 +104,11 @@ uv run python -m peak_racing run-matrix --seeds 11 23 37
 uv run python -m peak_racing resume --run runs/main/state/gamepad/m1_ppo/seed_11
 ```
 
-`demos` 按输入设备采集冻结专家的示范集，默认目标为 20 万决策帧。每个回合单独保存，清单记录场景、步数、结束原因和训练或留出分组。同一设备的训练种子及 M0、M2 共用其示范集。
+`demos` 按输入设备采集冻结专家的示范集，示范的构成与划分见[训练架构](docs/ARCHITECTURE.md#示范课程与配速)。`pilot` 使用配置中的试训预算，输出在 `runs/pilot`；`run-matrix` 串行执行正式组，跳过已完成的同配置运行。预算、课程配比、网络参数和阈值见[配置参考](docs/CONFIG.md)。
 
-`pilot` 的 PPO 预算为 122 次更新，输出在 `runs/pilot`。`run-matrix` 串行执行正式组，跳过同配置的完整运行。预算、课程配比、网络参数和阈值都在 [experiment.toml](experiment.toml)。训练默认使用 `--device auto`，传入 `--device cuda` 时 CUDA 不可用会直接报错，`--device cpu` 在本机检查或比较吞吐时使用。
+训练默认使用 `--device auto`，传入 `--device cuda` 时 CUDA 不可用会直接报错，`--device cpu` 在本机检查或比较吞吐时使用。
 
-选定正式 PPO 路线后，可以从同一个预算终点创建两个分支，各继续训练 977 次更新。历史分支使用第一轮各阶段的动作网络作为初始对手，按区块更新对手池；历史车手在 Python 环境进程中用 ONNX Runtime CPU 批量推理。
+选定正式 PPO 路线后，可以从同一个预算终点创建两个分支：
 
 ```sh
 uv run python -m peak_racing branch --run runs/main/state/gamepad/m2_bc_ppo/seed_11 --opponents fixed
@@ -113,7 +117,7 @@ uv run python -m peak_racing branch --run runs/main/state/gamepad/m2_bc_ppo/seed
 
 ## 评价与导出
 
-评价使用固定场景种子和确定性动作。`--paired-t0` 会在相同场景重跑传统车手，并记录双方都有有效圈速的配对数与圈速差。训练与评价均可分别使用 `--config`、`--project` 指定配置和模拟器；对已有运行使用其保存的实验参数。`--workers` 指定并行验证环境数。
+评价使用固定场景种子和确定性动作。`--paired-t0` 会在相同场景重跑传统车手，并记录双方都有效完成的配对数与圈速差。对已有运行使用其保存的实验参数；`--workers` 指定并行验证环境数。指标口径与选模规则见[训练架构](docs/ARCHITECTURE.md#验证分层与选模)。
 
 ```sh
 uv run python -m peak_racing evaluate --run runs/main/state/gamepad/m2_bc_ppo/seed_11 --split validation --paired-t0 --output runs/validation.json
@@ -122,9 +126,7 @@ uv run python -m peak_racing verify-export --model models/m2_seed11/m2_seed11_st
 uv run python -m peak_racing evaluate --model models/m2_seed11/m2_seed11_state_gamepad --split test --output runs/test.json
 ```
 
-导出器把策略的动作网络写成 `policy.onnx`，与模型说明、观测定义、验证摘要和参考样本一起打包，并用 ONNX Runtime 核对单样本及批量推理。`--checkpoint` 可取 `selected`、`final`、`latest` 或 `time_trial`，默认导出完整验证选出的 `selected`。批次训练会自动把选中的模型导出到 `models/<批次编号>/`。
-
-模型包包含动作网络、观测定义、方法说明、验证摘要和用于复查的输入输出样本。数值模型的 ONNX 输入为 `float32[batch, 256]` 或 `float32[batch, 264]`，纯视觉模型为 `float32[batch, 12, 90, 160]`。输出均为 `float32[batch, 2]`。M3 输出的两个值需与同一决策帧的 T0 基础动作合成。游戏导入的是 `models/` 中对应的车手文件夹。[数值观测](simulator/observation.json) · [视觉帧格式](simulator/vision.json)
+`--checkpoint` 可取 `selected`、`final`、`latest` 或 `time_trial`，默认导出完整验证选出的 `selected`。批次训练会自动把选中的模型导出到 `models/<批次编号>/`。模型包的文件清单见[仓库结构](docs/STRUCTURE.md#运行产物)，输入输出形状和残差合成见[训练架构](docs/ARCHITECTURE.md#检查点与导出)。
 
 ## 上游源码
 

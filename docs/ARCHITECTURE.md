@@ -1,14 +1,12 @@
 # 训练架构
 
-一次训练批次共享算法、课程和种子。批次里每个「观测方式 × 输入设备」组合是一个车手，各自采样、更新权重、接受验证并导出。游戏负责车辆和赛道物理，Python 负责安排场景和学习驾驶策略。[批次调度](../peak_racing/batch.py) · [源码索引](STRUCTURE.md)
-
 ## 启动与并行
 
-`train.cmd` 和 `train.sh` 共用 Python 的 `start` 入口。面板把选择交给 `launch.py`，由 `batch.py` 创建或打开批次的 `experiment.json`。新建时写入共用配置、模拟器路径和各车手的采样环境数。续训从这份清单读取配置，可以继续整个批次，也可以指定其中的车手。[启动流程](../peak_racing/launch.py) · [批次清单与调度](../peak_racing/batch.py)
+面板的观测和输入设备选择展开为车手：每个「观测方式 × 输入设备」组合是一个车手，各自采样、更新权重、接受验证并导出。`train.cmd` 和 `train.sh` 共用 Python 的 `start` 入口。面板把选择交给 `launch.py`，由 `batch.py` 创建或打开批次的 `experiment.json`。新建时写入共用配置、模拟器路径和各车手的采样环境数。续训从这份清单读取配置，可以继续整个批次，也可以指定其中的车手。[启动流程](../peak_racing/launch.py) · [批次清单与调度](../peak_racing/batch.py)
 
-车手并行和环境并行是两层。前者让不同模型同时训练，后者让同一个 PPO 模型从多个 Godot 环境收集一次更新所需的样本。调度器在批次的采样环境预算内为车手分配环境。并行车手通过事件队列把进度和日志交给主进程，各自可以继续采样，同一批次的完整验证依次进行。[采样环境](../peak_racing/train.py) · [进度与日志](../peak_racing/terminal.py) · [验证调度](../peak_racing/validation.py)
+车手并行和环境并行是两层。前者让不同模型同时训练，后者让同一个 PPO 模型从多个 Godot 环境收集一次更新所需的样本。调度器在批次的采样环境预算内为车手分配环境：预算为 8 且四名车手并行时，每名分到 2 个环境，每次更新仍各自采集 `rollout` 步。并行车手通过事件队列把进度和日志交给主进程，各自可以继续采样，同一批次的完整验证依次进行。[采样环境](../peak_racing/train.py) · [进度与日志](../peak_racing/terminal.py) · [验证调度](../peak_racing/validation.py)
 
-采样环境数和验证环境数由 [experiment.toml](../experiment.toml) 的 `envs`、`sampling_env_budget` 和 `validation_workers` 决定，每个环境每次贡献的步数由 `rollout` 和 `envs` 共同确定。
+采样环境数与验证环境数由 `envs`、`sampling_env_budget` 和 `validation_workers` 决定，各项含义见[配置参考](CONFIG.md)。
 
 ## 一次驾驶决策
 
@@ -23,7 +21,7 @@
 
 ## 示范、课程与配速
 
-默认的 M2 先训练 M0。内置车手跑完整回合，示范集按回合分出训练集和留出集。M0 在 PyTorch 中优化专家输入的负对数似然（手柄为高斯分布，键盘为两个分类分布），使用与 SB3 PPO 相同的双层 256 单元 Tanh 策略。M2 从匹配观测、设备、种子和示范集的 M0 检查点复制策略网络，再用 PPO 微调，并保存第零次更新作为选模候选。M1 从随机策略直接训练。M3 在数值观测下学习修正专家动作，rollout 保存策略采样的残差及其对数概率，车辆收到的合成动作另行记录。[示范数据](../peak_racing/demos.py) · [训练循环](../peak_racing/train.py) · [网络与动作](../peak_racing/models.py)
+默认的 M2 先训练 M0。内置车手跑完整回合，示范集按回合分出训练集和留出集：清单记录场景、步数、结束原因，以及每个回合落在哪一侧。同一设备的训练种子及 M0、M2 共用其示范集，集合按回合划分而不拆开单个回合。M0 在 PyTorch 中优化专家输入的负对数似然（手柄为高斯分布，键盘为两个分类分布），使用与 SB3 PPO 相同的双层 256 单元 Tanh 策略。M2 从匹配观测、设备、种子和示范集的 M0 检查点复制策略网络，再用 PPO 微调，并保存第零次更新作为选模候选。M1 从随机策略直接训练。M3 在数值观测下学习修正专家动作，rollout 保存策略采样的残差及其对数概率，车辆收到的合成动作另行记录。[示范数据](../peak_racing/demos.py) · [训练循环](../peak_racing/train.py) · [网络与动作](../peak_racing/models.py)
 
 行为克隆默认用 20% 的抽样学习静止起步的前三秒，剩余样本覆盖后续驾驶，比例见 `bc_launch_fraction`。训练用示范量以 manifest 的实际步数为准。
 
@@ -55,7 +53,9 @@
 
 同一车手有三种常用检查点。`latest.zip` 用来续训，`selected.zip` 是完整验证选出的策略，也是批次默认导出的版本，`final.zip` 记录训练结束时的权重。有可比的干净圈速时还会保存 `time_trial.zip`。检查点先写临时文件再替换。PPO 中断后从最近落盘的更新恢复策略、优化器、随机状态和各环境采样器，在新的物理回合继续；晚于检查点的更新需要重跑，未提交的半个 rollout 丢弃并单列样本量。[保存与恢复](../peak_racing/checkpoints.py) · [训练循环](../peak_racing/train.py)
 
-导出器把策略的动作网络写成 `policy.onnx`，与模型说明、观测定义、验证摘要和参考样本一起打包。它用 ONNX Runtime 核对单样本及批量推理后发布模型包。游戏选择车手文件夹导入，训练脚本用批次目录续训。模型包结构见[仓库结构](STRUCTURE.md#模型包)。[模型导出与校验](../peak_racing/models.py)
+导出器把策略的动作网络写成 `policy.onnx`，与模型说明、观测定义、验证摘要和参考样本一起打包。它用 ONNX Runtime 核对单样本及批量推理后发布模型包。游戏选择车手文件夹导入，训练脚本用批次目录续训。文件清单见[仓库结构](STRUCTURE.md#运行产物)。[模型导出与校验](../peak_racing/models.py)
+
+`policy.onnx` 的输入是 `float32[batch, 256]`（数值）或 `float32[batch, 264]`（M3 残差），纯视觉为 `float32[batch, 12, 90, 160]`，输出均为 `float32[batch, 2]`。M3 的两个输出需与同一决策帧的 T0 基础动作合成后才作为车辆请求。
 
 ## 设计依据
 
