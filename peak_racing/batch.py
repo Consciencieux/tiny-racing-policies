@@ -51,10 +51,11 @@ def run_batch(batch, device, modes=None):
     if any(mode not in devices for mode in chosen):
         raise ValueError("This batch does not contain every requested device")
 
+    models = ROOT / "models" / spec["batch_id"]
     with FileLock(str(batch / ".batch.lock"), timeout=0):
         for mode in chosen:
             run = batch / mode
-            model = run / "model"
+            model = models / mode
             saved = spec["devices"][mode]
             cfg = dict(spec["cfg"], input_mode=mode)
             if not run.exists():

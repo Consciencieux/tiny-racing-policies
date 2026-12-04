@@ -50,12 +50,14 @@ runs/<批次编号>/
     evaluation/
     metrics.csv
     training.log
-    model/
   gamepad/
     ...
+models/<批次编号>/
+  keyboard/
+  gamepad/
 ```
 
-训练完成后，在游戏里选对应车手的 `model/` 文件夹。包内的文件名固定，`model.json` 记录批次编号和车手名称。
+最终模型统一导出到根目录的 `models/`。在游戏里选 `models/<批次编号>/keyboard/` 或 `models/<批次编号>/gamepad/`。包内的文件名固定，`model.json` 记录批次编号和车手名称。
 
 继续训练时，把脚本打印的批次路径传给 `-ResumeBatch`。省略 `-InputMode` 会接续该批次内的所有车手。已完成的车手会跳过训练，已有模型包会保留。可传 `-Check` 单独检查模拟器。试训用 `-Pilot` 生成独立批次。
 
@@ -120,7 +122,7 @@ uv run python -m peak_racing verify-export --model models/m2_seed11
 uv run python -m peak_racing evaluate --model models/m2_seed11 --split test --output runs/test.json
 ```
 
-模型包包含动作网络、观测字段与尺度、方法说明、相应的验证摘要和用于复查的输入输出样本。ONNX 输入为 `float32[batch, 256]` 或 `float32[batch, 264]`，输出为 `float32[batch, 2]`。M3 输出的两个值需与同一决策帧的 T0 基础动作合成。完整字段定义见 [observation.json](simulator/observation.json)。游戏导入的是训练批次里的 `model/` 文件夹。
+模型包包含动作网络、观测字段与尺度、方法说明、相应的验证摘要和用于复查的输入输出样本。ONNX 输入为 `float32[batch, 256]` 或 `float32[batch, 264]`，输出为 `float32[batch, 2]`。M3 输出的两个值需与同一决策帧的 T0 基础动作合成。完整字段定义见 [observation.json](simulator/observation.json)。游戏导入的是 `models/` 中对应的车手文件夹。
 
 ## 上游源码
 

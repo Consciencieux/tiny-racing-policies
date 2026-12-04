@@ -28,15 +28,17 @@ class BatchContracts(unittest.TestCase):
                 (run / "complete.json").write_text("{}")
 
             def export(run, destination):
-                destination.mkdir()
+                destination.mkdir(parents=True)
                 (destination / "policy.onnx").write_bytes(run.name.encode())
 
-            with patch("peak_racing.batch.execute", side_effect=train), patch("peak_racing.batch.export_run", side_effect=export):
+            with (patch("peak_racing.batch.ROOT", root), patch("peak_racing.batch.execute", side_effect=train),
+                  patch("peak_racing.batch.export_run", side_effect=export)):
                 run_batch(batch, "cpu")
                 run_batch(batch, "cpu")
             self.assertEqual(visited, [("keyboard", False), ("gamepad", False)])
             for mode in ("keyboard", "gamepad"):
-                self.assertEqual((batch / mode / "model" / "policy.onnx").read_bytes(), mode.encode())
+                self.assertEqual((root / "models" / batch.name / mode / "policy.onnx").read_bytes(), mode.encode())
+                self.assertFalse((batch / mode / "model").exists())
 
     def test_resume_only_named_device_and_recovers_an_unstarted_device(self):
         with tempfile.TemporaryDirectory() as work, patch("peak_racing.train.read_simulation", return_value={}):
