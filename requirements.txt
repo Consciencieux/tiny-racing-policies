@@ -28,8 +28,12 @@ gymnasium==1.4.0
     #   tiny-racing-policies
 jinja2==3.1.6
     # via torch
+markdown-it-py==4.3.0
+    # via rich
 markupsafe==3.0.4
     # via jinja2
+mdurl==0.1.2
+    # via markdown-it-py
 ml-dtypes==0.7.0
     # via
     #   onnx
@@ -110,6 +114,10 @@ protobuf==7.36.2
     # via
     #   onnx
     #   onnxruntime
+pygments==2.21.0
+    # via rich
+rich==15.0.0
+    # via tiny-racing-policies
 setuptools==84.2.1
     # via torch
 stable-baselines3==2.9.2

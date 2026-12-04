@@ -154,6 +154,20 @@ def model_name(batch_id: str, observation: str, input_mode: str) -> str:
     return f"{batch_id}_{observation}_{input_mode}"
 
 
+def package_ready(path):
+    if not all((path / name).is_file() for name in ("policy.onnx", "model.json", "observation.json")):
+        return False
+    try:
+        if (path / "reference.npz").is_file():
+            verify_export(path)
+        else:
+            FrozenActor(path)
+    except Exception:
+        # A referenced package may be incomplete or unreadable after a manual copy.
+        return False
+    return True
+
+
 def export_actor(policy, method, destination, capability=None, *, batch_id=None):
     from copy import deepcopy
     destination = Path(destination)

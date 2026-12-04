@@ -48,7 +48,7 @@ uv run python -m unittest discover -s tests
 
 ## 启动训练批次
 
-双击 [train.cmd](train.cmd)（Linux 和 macOS 用 `./train.sh`）打开设置面板，用方向键选择观测、车手、训练方法、同时训练的车手数和计算设备，回车开始训练。最近一次训练已经完成并导出模型时，直接开始新的一批。最近一次还没完成时，先询问是接着训练，还是开始新的。面板默认选中 256 维数值、手柄和示范预训练后 PPO 微调（`m2_bc_ppo`），种子为 11。带参数运行会跳过面板，把参数当成面板的初始选中值。
+双击 [train.cmd](train.cmd)（Linux 和 macOS 用 `./train.sh`）打开设置面板，用方向键选择观测、车手、训练方法、同时训练的车手数和计算设备，回车开始训练。最近一次训练已经完成并导出模型时，直接开始新的一批。最近一次还没完成时，先询问是接着训练，还是开始新的。面板默认选中 256 维数值、手柄和示范预训练后 PPO 微调（`m2_bc_ppo`），种子为 11。带参数运行直接按参数训练；再加 `--choose` 会先打开面板，把这些参数当成初始选中值。
 
 ```sh
 uv run python -m peak_racing start --observation state --input-mode keyboard --pilot --seed 7
@@ -63,16 +63,16 @@ uv run python -m peak_racing start --observation both --input-mode both --jobs 4
 ```text
 runs/<批次编号>/
   experiment.json
+  training.log
   keyboard/
     checkpoints/
     evaluation/
     metrics.csv
-    training.log
   gamepad/
     ...
 ```
 
-上例为单观测批次。混合观测批次的运行目录为 `runs/<批次编号>/<state 或 vision>/<keyboard 或 gamepad>/`。同一批次共享采样环境上限 `sampling_env_budget`（默认 8）。四名车手同时训练时每名分到 2 个采样环境，每次 PPO 更新仍各采集 4096 步。每个车手的完整验证（含快检触发的补充验证）依次执行，其他车手可以继续采样。验证环境另由 `validation_workers` 控制。验证报告的 `timing.wait_seconds` 单独记录等待完整验证的时间。
+交互终端为每个车手保留一行，显示示范采集、训练、验证和导出的当前阶段。批次的 `training.log` 按车手记录这些阶段与日志。上例为单观测批次。混合观测批次的运行目录为 `runs/<批次编号>/<state 或 vision>/<keyboard 或 gamepad>/`。同一批次共享采样环境上限 `sampling_env_budget`（默认 8）。四名车手同时训练时每名分到 2 个采样环境，每次 PPO 更新仍各采集 4096 步。每个车手的完整验证（含快检触发的补充验证）依次执行，其他车手可以继续采样。验证环境另由 `validation_workers` 控制。验证报告的 `timing.wait_seconds` 单独记录等待完整验证的时间。
 
 最终模型按批次导出到 `models/<批次编号>/`。里面每个车手文件夹以批次编号开头，后缀依次表示观测方式和输入方式。四个车手全部选中时，同一批次包含四个模型包。
 
@@ -113,7 +113,7 @@ M2 批次自动复用设备、观测和单车课程配比相符的示范集，�
 
 两条验证赛道都要通过。每条赛道的起步前三秒合法进度中位数至少为教师的 85%。静止起步整圈和飞驰圈分别要求至少 80% 的回合干净完圈，配对用时中位数不超过教师的 110%。同时通过直道检查，才会在交通阶段练习跟车和超车。模型退化时，后续新回合恢复单车练习。逐组成绩和相对教师的分段差值见验证报告的 `pace.tracks`，阈值见 [experiment.toml](experiment.toml)。
 
-当两条验证赛道的两种整圈都有干净成绩时，训练额外保留单车计时检查点 `checkpoints/time_trial.zip`。选取时先比较最低干净完圈率，达到门槛后优先改善最慢一组的相对圈时。可用 `export --checkpoint time_trial` 导出这一版。双击脚本将默认选中的模型导出到根目录的 `models/`。
+当两条验证赛道的两种整圈都有干净成绩时，训练额外保留单车计时检查点 `checkpoints/time_trial.zip`。选取时先比较最低干净完圈率，达到门槛后优先改善最慢一组的相对圈时。可用 `export --checkpoint time_trial` 导出这一版。
 
 `--baseline-batch` 指定已完成的同设备、同观测和同种子 M1 批次。程序从原策略和优化器继续，按当前 M2 的学习率安排、场景种子和新增 PPO 预算训练，对照回放结果写入同批次的 `baseline/<设备>/evaluation/`，两组完成后可在 `<设备>/comparison.json` 对照相同新增步数的成绩。比较各自确定性回放和分任务成功率，另计示范量与 M1 原有训练步数。
 

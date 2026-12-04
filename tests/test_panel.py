@@ -35,19 +35,61 @@ class PanelContracts(unittest.TestCase):
 
     def test_resume_without_filters_runs_the_entire_batch(self):
         from peak_racing.__main__ import parser
-        from peak_racing.panel import start
+        from peak_racing.launch import start
         args = parser().parse_args(["start", "--resume", "batch", "--device", "cpu"])
-        with patch("peak_racing.__main__.launch_batch") as launch:
+        with (patch("peak_racing.launch.launch_batch") as launch,
+              patch("peak_racing.launch.resume_spec", return_value=dict(project=".", cfg={}, devices={"gamepad": {}}))):
             start(args)
         request = launch.call_args.args[0]
         self.assertIsNone(request.input_mode)
         self.assertIsNone(request.observation)
 
+    def test_start_honors_config_and_explicit_overrides(self):
+        from peak_racing.__main__ import parser
+        from peak_racing.launch import start
+        from peak_racing.prepare import ROOT
+        with tempfile.TemporaryDirectory() as work:
+            project = Path(work)
+            cfg = project / "custom.toml"
+            defaults = (ROOT / "experiment.toml").read_text(encoding="utf-8")
+            cfg.write_text('observation = "vision"\n' + defaults.replace('input_mode = "gamepad"', 'input_mode = "keyboard"'))
+            (project / "simulation.json").touch()
+            for overrides, expected in (([], ("vision", "keyboard")), (["--observation", "state"], ("state", "keyboard"))):
+                args = parser().parse_args(["start", "--device", "cpu", "--project", work, "--config", str(cfg), *overrides])
+                with patch("peak_racing.launch.launch_batch") as launch:
+                    start(args)
+                request, settings, _ = launch.call_args.args
+                self.assertEqual((request.observation, request.input_mode), expected)
+                self.assertEqual((settings["observation"], settings["input_mode"]), expected)
+
+    def test_choose_custom_root_resumes_and_check_uses_saved_driver(self):
+        from peak_racing.__main__ import parser
+        from peak_racing.launch import start
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            batch = root / "latest"
+            batch.mkdir()
+            spec = dict(batch_id="latest", project=work, cfg=dict(envs=1, observation="vision"),
+                        devices={"keyboard": dict(input_mode="keyboard", observation="vision")})
+            (batch / "experiment.json").write_text(json.dumps(spec))
+            with (patch("peak_racing.panel.ask_resume", return_value="resume"),
+                  patch("peak_racing.batch.run_batch") as run):
+                start(parser().parse_args(["start", "--choose", "--runs", work, "--device", "cpu"]))
+                self.assertEqual(run.call_args.args[0], batch)
+            with patch("peak_racing.check.check") as check:
+                start(parser().parse_args(["start", "--resume", str(batch), "--check", "--device", "cpu"]))
+                cfg, project, _ = check.call_args.args
+                self.assertEqual((cfg["observation"], cfg["input_mode"], project), ("vision", "keyboard", root))
+                with self.assertRaisesRegex(ValueError, "找不到"):
+                    start(parser().parse_args(["start", "--resume", str(root / "missing"), "--check"]))
+                self.assertEqual(check.call_count, 1)
+
     def test_unavailable_device_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "Metal"):
             resolve_device("mps", ["auto", "cuda", "cpu"])
 
-    def test_finished_batch_is_not_offered_again(self):
+    @patch("peak_racing.models.FrozenActor")
+    def test_finished_batch_is_not_offered_again(self, actor):
         from peak_racing.batch import latest_unfinished
 
         with tempfile.TemporaryDirectory() as folder:
@@ -82,7 +124,8 @@ class PanelContracts(unittest.TestCase):
         (batch / "gamepad" / "complete.json").write_text("{}", encoding="utf-8")
         model = root / "models" / name / f"{name}_state_gamepad"
         model.mkdir(parents=True)
-        (model / "policy.onnx").write_bytes(b"ok")
+        for name in ("policy.onnx", "observation.json", "model.json"):
+            (model / name).write_bytes(b"ok")
 
 
 if __name__ == "__main__":

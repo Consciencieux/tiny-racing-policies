@@ -2,18 +2,20 @@
 import gc
 import json
 import multiprocessing
-import os
 import tempfile
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from datetime import datetime
+from threading import Thread
+from uuid import uuid4
 from pathlib import Path
 
 import torch
 from filelock import FileLock, Timeout
 
 from . import demos, train
-from .models import model_name
+from .models import model_name, package_ready
 from .prepare import ROOT
+from .terminal import Dashboard, Event, console, worker_output
 from .train import execute, export_run
 
 
@@ -95,12 +97,13 @@ def create_batch(root, cfg, project, method, seed, modes, *, pilot=False, bc_bat
 
     root = Path(root).resolve()
     root.mkdir(parents=True, exist_ok=True)
-    prefix = f"{datetime.now():%Y-%m-%d}_{method}_seed{seed}_"
+    created = datetime.now()
+    prefix = f"{created:%Y-%m-%d}_{method}_seed{seed}_"
     batch = Path(tempfile.mkdtemp(prefix=prefix, dir=root))
     shared = dict(cfg, observation=observation)
     shared.pop("input_mode", None)
     train.save_json(batch / "experiment.json", dict(batch_id=batch.name, cfg=shared, project=str(project),
-                    method=method, seed=seed, pilot=pilot, devices=devices, jobs=concurrency))
+                    method=method, seed=seed, pilot=pilot, devices=devices, jobs=concurrency, created_at=created.timestamp()))
     print(f"训练批次：{batch}", flush=True)
     return batch
 
@@ -153,9 +156,9 @@ def driver_finished(batch, spec, key):
     driver = spec["devices"][key]
     obs = driver.get("observation", spec.get("cfg", {}).get("observation", "state"))
     mode = driver.get("input_mode", key)
-    exported = model_folder(spec, obs, mode) / "policy.onnx"
+    exported = model_folder(spec, obs, mode)
     compared = not driver.get("baseline") or (Path(batch) / key / "comparison.json").is_file()
-    return (Path(batch) / key / "complete.json").is_file() and exported.is_file() and compared
+    return (Path(batch) / key / "complete.json").is_file() and compared and package_ready(exported)
 
 
 def latest_batch(root):
@@ -174,7 +177,7 @@ def latest_batch(root):
             continue
         if "batch_id" not in spec or "devices" not in spec:
             continue
-        found.append((manifest.stat().st_mtime, path, spec))
+        found.append((spec.get("created_at", manifest.stat().st_mtime), path, spec))
     if not found:
         return None
     _, path, spec = max(found, key=lambda item: item[0])
@@ -206,7 +209,7 @@ def model_folder(spec, observation, mode):
     path = models / batch_id / name
     if not path.exists():
         for previous in (models / name, models / observation / batch_id / mode):
-            if (previous / "policy.onnx").is_file():
+            if package_ready(previous):
                 return previous
     return path
 
@@ -251,84 +254,130 @@ def run_driver(batch, spec, key, device):
                                  dataset_id=saved.get("dataset_id"))
                 pending.rename(run)
         if not (run / "complete.json").is_file():
-            previous_log = os.environ.get("PEAK_RACING_LOG")
-            os.environ["PEAK_RACING_LOG"] = str(run / "training.log")
-            try:
-                execute(run, device, resume=(run / "checkpoints/latest.zip").is_file())
-            finally:
-                if previous_log is None:
-                    os.environ.pop("PEAK_RACING_LOG", None)
-                else:
-                    os.environ["PEAK_RACING_LOG"] = previous_log
-        if not model.exists():
-            export_run(run, model)
+            execute(run, device, resume=(run / "checkpoints/latest.zip").is_file())
+        if not package_ready(model):
+            console.status("导出并验证模型")
+            if model.exists():
+                backup = model.with_name(f"{model.name}.incomplete-{uuid4().hex[:8]}")
+                with tempfile.TemporaryDirectory(dir=model.parent) as staging:
+                    replacement = Path(staging) / model.name
+                    export_run(run, replacement)
+                    model.rename(backup)
+                    try:
+                        replacement.rename(model)
+                    except OSError:
+                        backup.rename(model)
+                        raise
+                console.log(f"原有模型包不完整，已保留在 {backup}")
+            else:
+                export_run(run, model)
         if saved.get("baseline"):
             write_comparison(run, batch / "baseline" / key, saved, cfg)
-        print(f"{obs}/{mode} 模型：{model}", flush=True)
+        console.status("完成")
+        console.log(f"模型：{model}")
+
+
+def _worker_init(events):
+    console.sink = events.put
 
 
 def _run_parallel_driver(batch, spec, key, device):
-    os.environ["PEAK_RACING_DRIVER"] = key
     try:
-        run_driver(batch, spec, key, device)
+        with console.bind(key, console.sink), worker_output():
+            run_driver(batch, spec, key, device)
     finally:
         gc.collect()
         if torch.cuda.is_initialized():
             torch.cuda.empty_cache()
 
 
+def selected_drivers(spec, modes, observation):
+    drivers = {}
+    for key, driver in spec["devices"].items():
+        obs = driver.get("observation", spec["cfg"].get("observation", "state"))
+        mode = driver.get("input_mode", key)
+        if observation in (None, "both", obs) and (not modes or mode in modes):
+            drivers[key] = (obs, mode)
+    pairs = set(drivers.values())
+    if (not drivers or (modes and set(modes) - {m for _, m in pairs})
+            or (observation == "both" and len({o for o, _ in pairs}) != 2)):
+        raise ValueError("这个批次中没有所选车手")
+    return drivers
+
+
+def parallel_drivers(batch, spec, keys, device, concurrency, receive, failed):
+    ctx = multiprocessing.get_context("spawn")
+    events = ctx.SimpleQueue()
+    output_errors = []
+
+    def drain():
+        # Keep reading until the pool has shut down, even if a log write fails.
+        while (event := events.get()) is not None:
+            if not output_errors:
+                try:
+                    receive(event)
+                except Exception as error:
+                    output_errors.append(error)
+
+    reader = Thread(target=drain)
+    reader.start()
+    try:
+        with ProcessPoolExecutor(max_workers=concurrency, mp_context=ctx,
+                                 initializer=_worker_init, initargs=(events,)) as pool:
+            futures = {pool.submit(_run_parallel_driver, batch, spec, key, device): key for key in keys}
+            for future in as_completed(futures):
+                error = future.exception()
+                if error is not None:
+                    failed(futures[future], error, events.put)
+    finally:
+        events.put(None)
+        reader.join()
+        events.close()
+    if output_errors:
+        raise output_errors[0]
+
+
 def run_batch(batch, device, modes=None, *, observation=None, jobs=None):
     batch = Path(batch).resolve()
     failures = []
-
-    def failed(key, error):
-        print(f"{key} 训练失败：{error}", flush=True)
-        error.add_note(f"车手 {key}，训练目录 {batch / key}")
-        failures.append((key, error))
 
     with FileLock(str(batch / ".batch.lock"), timeout=0):
         spec = json.loads((batch / "experiment.json").read_text(encoding="utf-8"))
         if "batch_id" not in spec:
             raise ValueError("Select a batch directory containing the shared experiment.json")
         selected = []
-        available = set()
-        for key, driver in spec["devices"].items():
-            obs = driver.get("observation", spec["cfg"].get("observation", "state"))
-            mode = driver.get("input_mode", key)
-            if observation in (None, "both", obs) and (modes is None or mode in modes):
-                available.add((obs, mode))
-                if driver_finished(batch, spec, key):
-                    print(f"{key} 已完成", flush=True)
-                else:
-                    selected.append(key)
-        if (not available or (modes and set(modes) - {m for _, m in available})
-                or (observation == "both" and len({o for o, _ in available}) != 2)):
-            raise ValueError("This batch does not contain every requested driver")
+        for key in selected_drivers(spec, modes, observation):
+            if driver_finished(batch, spec, key):
+                print(f"{key} 已完成", flush=True)
+            else:
+                selected.append(key)
         planned = spec.get("jobs", 1)
         if jobs is not None and jobs > planned:
             raise ValueError(f"This batch was prepared for at most {planned} simultaneous drivers")
         if not selected:
             return
         concurrency = min(jobs or planned, len(selected))
-        print(f"同时训练 {concurrency} 个车手进程", flush=True)
+        if concurrency > 1:
+            print(f"同时训练 {concurrency} 个车手", flush=True)
         for key in selected:
             n = spec["devices"][key].get("envs", spec["cfg"]["envs"])
             print(f"  {key}  {n} 个采样环境", flush=True)
-        if concurrency == 1:
-            for key in selected:
-                try:
-                    run_driver(batch, spec, key, device)
-                except Exception as error:
-                    failed(key, error)
-        else:
-            with ProcessPoolExecutor(max_workers=concurrency, mp_context=multiprocessing.get_context("spawn")) as pool:
-                futures = {pool.submit(_run_parallel_driver, batch, spec, key, device): key for key in selected}
-                for future in as_completed(futures):
-                    key = futures[future]
+        with (batch / "training.log").open("a", encoding="utf-8") as log, Dashboard(selected, log).display() as receive:
+            def failed(key, error, send):
+                failures.append((key, error))
+                error.add_note(f"车手 {key}，训练目录 {batch / key}")
+                send(Event(key, "status", "失败"))
+                send(Event(key, "log", str(error)))
+
+            if concurrency == 1:
+                for key in selected:
                     try:
-                        future.result()
+                        with console.bind(key, receive), worker_output():
+                            run_driver(batch, spec, key, device)
                     except Exception as error:
-                        failed(key, error)
+                        failed(key, error, receive)
+            else:
+                parallel_drivers(batch, spec, selected, device, concurrency, receive, failed)
     if len(failures) == 1:
         raise failures[0][1]
     if failures:

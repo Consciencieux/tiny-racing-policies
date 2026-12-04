@@ -78,6 +78,7 @@ def prepare(source, output):
                             capture_output=True)
     if exists.returncode:
         raise ValueError(f"Peak Racing {RELEASE} is missing from {source}. Fetch the tag or clone with --branch {RELEASE}.")
+    print(f"从 Peak Racing 构建训练工程：{source}", flush=True)
     output.mkdir(parents=True, exist_ok=False)
     try:
         _build(source, output)
@@ -107,7 +108,7 @@ def _build(source, output):
     finally:
         os.remove(normalized)
     shutil.copytree(SIM, output / "game/training", ignore=shutil.ignore_patterns("*.patch"))
-    subprocess.run(["dotnet", "build", "game/Racing.Game.csproj", "--disable-build-servers"], cwd=output, check=True)
+    subprocess.run(["dotnet", "build", "game/Racing.Game.csproj", "--disable-build-servers", "--verbosity", "quiet", "--nologo"], cwd=output, check=True)
     subprocess.run([godot_binary(), "--headless", "--path", str(output / "game"),
                     "--editor", "--import"], cwd=output, check=True)
     (output / "simulation.json").write_text(json.dumps(dict(

@@ -12,9 +12,11 @@ from .env import RacingEnv
 from .scenarios import COURSES, draw_scenario, evaluation_cases
 
 
-def straight_checks(cfg, project, predict):
+def straight_checks(cfg, project, predict, *, on_progress=None):
     """Test an unassisted launch and a 3-second rolling handover on each Street 1 straight."""
     cases = []
+    if on_progress:
+        on_progress(0, 6)
     with RacingEnv(cfg, project) as env:
         gas = np.array([1, 2]) if env.keyboard else np.array([0., 1.], np.float32)
         for origin in (0.30, 0.55, 0.975):
@@ -54,6 +56,8 @@ def straight_checks(cfg, project, predict):
                                   offtrack_seconds=outside, peak_lateral_metres=lateral, peak_steer=peak,
                                   first_gas_seconds=first_gas, pedals=pedals, steer=steering,
                                   passed=progress >= (20 if rolling else 3) and hits == 0 and outside == 0))
+                if on_progress:
+                    on_progress(len(cases), 6)
     return cases
 
 
@@ -168,7 +172,7 @@ def _replay_lane(env, blocks, rows):
         yield from _replay_cases(env, block, rows)
 
 
-def run_cases(cfg, project, control, predict, cases, *, usage=None):
+def run_cases(cfg, project, control, predict, cases, *, usage=None, on_progress=None):
     """Each lane owns a Godot process and frame history. Only inference is shared."""
     cases = list(enumerate(cases))
     if not cases:
@@ -179,7 +183,10 @@ def run_cases(cfg, project, control, predict, cases, *, usage=None):
         usage["workers"] = max(count, usage.get("workers", 0))
     if count < 1:
         raise ValueError("validation_workers must be positive")
-    rows = [{} for _ in cases]
+    rows = {}
+    reported = 0
+    if on_progress:
+        on_progress(0, len(cases))
 
     def advance(lane, action):
         try:
@@ -200,6 +207,9 @@ def run_cases(cfg, project, control, predict, cases, *, usage=None):
         while active:
             work = [lanes[i] for i in active]
             observed = list(pool.map(advance, work, actions) if pool else map(advance, work, actions))
+            if on_progress and len(rows) != reported:
+                reported = len(rows)
+                on_progress(reported, len(cases))
             live = [(i, obs) for i, obs in zip(active, observed, strict=True) if obs is not None]
             active = [i for i, _ in live]
             if active:
@@ -207,24 +217,24 @@ def run_cases(cfg, project, control, predict, cases, *, usage=None):
                            else [envs[i].neutral_action for i in active])
                 if len(actions) != len(active):
                     raise ValueError("Policy returned an unexpected action batch size")
-    return rows
+    return [rows[i] for i in range(len(cases))]
 
 
-def evaluate(cfg, project, control, predict, split, episodes, *, solo_only=False, usage=None):
+def evaluate(cfg, project, control, predict, split, episodes, *, solo_only=False, usage=None, on_progress=None):
     cases = evaluation_cases(cfg, split, episodes, control)
     if solo_only:
         cases = (s for s in cases if s["task"] in ("lap", "flying_lap"))
-    return run_cases(cfg, project, control, predict, cases, usage=usage)
+    return run_cases(cfg, project, control, predict, cases, usage=usage, on_progress=on_progress)
 
 
-def corner_probes(cfg, project, control, predict, slots):
+def corner_probes(cfg, project, control, predict, slots, *, on_progress=None):
     cases = []
     for track in COURSES["train"]:
         for slot in slots:
             scene = draw_scenario(cfg, "corner", cfg["env_seed"] + slot, "train", control, track=track)
             scene["corner_slot"] = slot
             cases.append(scene)
-    return run_cases(cfg, project, control, predict, cases)
+    return run_cases(cfg, project, control, predict, cases, on_progress=on_progress)
 
 
 def update_corner_practice(history, rows, teacher):
