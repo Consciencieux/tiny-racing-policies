@@ -1,17 +1,19 @@
 # Tiny Racing Policies
 
-用 Peak Racing 的 Road GT、赛道碰撞和计圈规则训练本地车手。每个环境有一辆学习车，Godot 以 120 Hz 推进物理，策略每四个物理步决定一次转向和油门或制动。一次动作持续期间若比赛结束，环境立即返回终止帧。
+本仓库是 [Peak Racing](https://github.com/Consciencieux/Peak-Racing) 的本地 AI 车手训练代码仓库。
 
 | 训练方法 | 输入 | 初始化与动作 |
 | --- | --- | --- |
-| `m0_bc` | 256 维 | 从正常风格 T0 的实际转向和踏板请求学习 |
-| `m1_ppo` | 256 维 | 从随机初始化开始，用 PPO 学习完整动作 |
-| `m2_bc_ppo` | 256 维 | 从同种子 M0 复制动作网络，重新初始化价值网络、探索方差和优化器 |
-| `m3_residual_ppo` | 264 维 | 读取 T0 建议，分别以 0.35 和 0.50 的范围修正转向和纵向请求。残差输出层从零开始 |
+| `m0_bc` | 256 维或画面 | 从正常风格 T0 的实际转向和踏板请求学习 |
+| `m1_ppo` | 256 维或画面 | 从随机初始化开始，用 PPO 学习完整动作 |
+| `m2_bc_ppo` | 256 维或画面 | 从同种子 M0 复制动作网络，重新初始化价值网络、探索方差和优化器 |
+| `m3_residual_ppo` | 264 维 | 读取所选设备的 T0 输入并修正转向与踏板，初始确定性输出保持专家建议 |
+
+键盘和手柄从第一个回合起分开训练。示范、训练、评估和历史对手都按输入设备匹配。
 
 ## 准备环境
 
-训练基于 Peak Racing **v0.1.0**（`766674bf53ca46adeb944fc57acec41b3004532e`）。需要 Git、uv、Python 3.12 或 3.13、Godot 4.7.2 .NET 和 .NET SDK 11.0.100。把游戏源码克隆到相邻目录，或在已有克隆中执行 `git fetch --tags`。若 Godot 未加入 PATH，用环境变量 `GODOT_BIN` 指定 .NET 版编辑器的可执行文件。
+需要 Git、uv、Python 3.12 或 3.13、Godot 4.7.2 .NET 和 .NET SDK 11.0.100。把游戏源码克隆到相邻目录，或在已有克隆中执行 `git fetch --tags`。若 Godot 未加入 PATH，用环境变量 `GODOT_BIN` 指定 .NET 版编辑器的可执行文件。
 
 在 NVIDIA 训练机上，Python 调用 PyTorch 完成行为克隆及 PPO 的网络计算，Godot 在 CPU 上运行每辆车的物理与赛道规则。Windows x64 的锁文件选择 PyTorch 官方 CUDA 13.0 构建，需要兼容的 NVIDIA 驱动。下列命令在训练仓库根目录运行，最后一行检查显卡、策略前向计算与模拟器采样。[PyTorch 安装说明](https://pytorch.org/get-started/locally/)
 
@@ -21,7 +23,7 @@ uv run python -m peak_racing prepare --peak-racing ../Peak-Racing
 uv run python -m peak_racing check --device cuda
 ```
 
-`prepare` 从本地 Git 对象库读取发布提交，在新目录 `.racing/world` 中构建训练用工程。游戏仓库可以停在开发分支。训练场景直接调用游戏的车辆执行器、电脑车手和比赛规则。Python 通过本机 TCP 向每个独立 Godot 进程发送动作。若已有其他版本的工程，可用 `prepare --output` 指定新目录，并在采集、训练或检查时用 `--project` 选择它。示范集须用本版本重新采集。
+`prepare` 从本地 Git 对象库读取发布提交，在新目录 `.racing/player-world-v3` 中构建训练用工程。游戏仓库可以停在开发分支。训练场景直接调用游戏的车辆执行器、电脑车手和比赛规则。Python 通过本机 TCP 向每个独立 Godot 进程发送动作。若已有其他版本的工程，可用 `prepare --output` 指定新目录，并在采集、训练或检查时用 `--project` 选择它。示范集须用本版本重新采集。
 
 `check` 在正式赛道和轻量赛道检查车辆步进、历史观测、残差动作、终止与截断。模型初始化、检查点读写与 ONNX 批量推理可单独检查。
 
@@ -29,19 +31,70 @@ uv run python -m peak_racing check --device cuda
 uv run python -m unittest discover -s tests
 ```
 
-## 在 Windows 上启动
+## 启动训练批次
 
-双击 [train.cmd](train.cmd)，默认训练 `m1_ppo`、种子 11。换方法或种子时运行 [train.ps1](train.ps1)：
+双击 [train.cmd](train.cmd)，选择 256 维观测或纯视觉，再选择键盘、手柄或两个车手。默认方法为示范预训练后 PPO 微调（`m2_bc_ppo`），种子为 11。也可从 PowerShell 指定训练参数。
 
 ```powershell
-.\train.ps1 -Method m3_residual_ppo -Seed 11
+.\train.ps1 -Observation state -InputMode keyboard -Pilot -Seed 7
+.\train.ps1 -Observation vision -InputMode gamepad -Pilot -Seed 7
+.\train.ps1 -Observation state -InputMode keyboard -BaselineBatch '<同种子 M1 批次路径>' -Pilot -Seed 7
+.\train.ps1 -InputMode both -Method m1_ppo -Seed 11
 ```
 
-关掉窗口后再双击，从 `runs/main/<method>/seed_<seed>/checkpoints/latest.zip` 继续。检查点在开训、每 122 次更新、第 245、733、1,465 次更新，以及验证成绩变好时写入。窗口用同一行进度条显示当前更新，完整记录在同目录的 `metrics.csv`。导出的动作网络在 `models/`。
+每次新训在 `runs/` 下创建一个带唯一编号的目录，并把共用的算法、种子、课程和预算保存到 `experiment.json`。选两个车手时，先完成键盘车手及其导出，再开始手柄车手。每个车手都有自己的检查点、验证结果和日志。
+
+```text
+runs/<批次编号>/
+  experiment.json
+  keyboard/
+    checkpoints/
+    evaluation/
+    metrics.csv
+    training.log
+  gamepad/
+    ...
+models/<state 或 vision>/<批次编号>/
+  keyboard/
+  gamepad/
+```
+
+最终模型统一导出到根目录的 `models/`。在游戏里选观测类别和批次下的 `keyboard/` 或 `gamepad/` 模型文件夹。包内的文件名固定，`model.json` 记录批次编号和车手名称。
+
+继续训练时，把脚本打印的批次路径传给 `-ResumeBatch`。省略 `-InputMode` 会接续该批次内的所有车手。已完成的车手会跳过训练，已有模型包会保留。可传 `-Check` 单独检查模拟器。试训用 `-Pilot` 生成独立批次。
+
+```powershell
+.\train.ps1 -ResumeBatch '<批次路径>'
+.\train.ps1 -ResumeBatch '<批次路径>' -InputMode gamepad
+.\train.ps1 -Check -InputMode both -Device cpu
+```
+
+也可以调用同一个批次入口。
+
+```sh
+uv run python -m peak_racing batch --input-mode both --method m1_ppo --seed 11
+uv run python -m peak_racing batch --resume "<批次路径>"
+```
+
+M2 批次自动复用设备、观测和单车课程配比相符的示范集，缺少时在批次内采集，并训练 M0。也可以用 `-BcBatch '<M0 批次路径>'`（或 `batch --bc-batch`）选定同种子、同设备和同示范集的 M0 权重。
+
+### 单车计时与配速验证
+
+训练在 Street 1 的三个直道起点分别检查自主起步及约 56 km/h 接管。每个检查窗口为 3 秒，要求起步至少合法前进 3 米、接管至少 20 米，同时无接触和越界。M0 通过六项检查并在单车验证中取得有效完圈后才进入微调。每次验证的 JSON 保存首次油门时间、按键序列、最大横向偏移与接触数。M2 保存第零次更新作为选模候选。行为克隆默认用 20% 的抽样学习静止起步的前三秒，剩余样本覆盖后续驾驶。训练用示范量以 manifest 的实际步数为准。
+
+256 维和纯视觉使用相同课程、奖励和配速标准，键盘和手柄各自与同设备的内置车手比较。单车提速阶段按决策帧分配为静止起步整圈 30%、飞驰圈 35%、慢弯 25%、纠偏 10%。静止起步整圈从发车计时。飞驰圈由内置车手助跑，在起点线前交给模型，过线才计时。助跑期间的动作和奖励均不计入训练。
+
+每圈记录四段用时。慢弯从入弯前带速接管，沿程在 30、65、100 米记录分段时间、首次刹车位置和入段、最低、出段速度。PPO 每次验证轮换检查训练赛道的弯道。反复失败或比教师慢的弯道最多选三个，后续慢弯练习一半优先从中抽取。验证赛道和终测赛道独立于专项采样。
+
+两条验证赛道都要通过。每条赛道的起步前三秒合法进度中位数至少为教师的 85%。静止起步整圈和飞驰圈分别要求至少 80% 的回合干净完圈，配对用时中位数不超过教师的 110%。同时通过直道检查，才会在交通阶段练习跟车和超车。模型退化时，后续新回合恢复单车练习。逐组成绩和相对教师的分段差值见验证报告的 `pace.tracks`，阈值见 [experiment.toml](experiment.toml)。
+
+当两条验证赛道的两种整圈都有干净成绩时，训练额外保留单车计时检查点 `checkpoints/time_trial.zip`。选取时先比较最低干净完圈率，达到门槛后优先改善最慢一组的相对圈时。可用 `export --checkpoint time_trial` 导出这一版。双击脚本将默认选中的模型导出到根目录的 `models/`。
+
+`-BaselineBatch` 指定已完成的同设备、同观测和同种子 M1 批次。程序从原策略和优化器继续，按当前 M2 的学习率安排、场景种子和新增 PPO 预算训练，对照回放结果写入同批次的 `baseline/<设备>/evaluation/`，两组完成后可在 `<设备>/comparison.json` 对照相同新增步数的成绩。比较各自确定性回放和分任务成功率，另计示范量与 M1 原有训练步数。
 
 ## 示范与训练
 
-先采集一份冻结专家的示范集。默认目标为 20 万决策帧，最后一个回合会完整写出。每个回合单独保存，清单记录场景、步数、结束原因和训练或留出分组。所有训练种子及 M0、M2 共用该数据集。
+先采集一份冻结专家的示范集。默认目标为 20 万决策帧，最后一个回合会完整写出。每个回合单独保存，清单记录场景、步数、结束原因和训练或留出分组。同一输入设备的训练种子及 M0、M2 共用其示范集。下列研究命令可分别运行单设备与正式实验矩阵。
 
 ```sh
 uv run python -m peak_racing demos
@@ -51,14 +104,14 @@ uv run python -m peak_racing train --method m2_bc_ppo --seed 11
 uv run python -m peak_racing train --method m3_residual_ppo --seed 11
 ```
 
-M1、M3 可在环境准备好后直接训练。M0 在 PyTorch 中优化专家动作的高斯负对数似然，使用与 SB3 PPO 相同的双层 256 单元 Tanh 策略。每轮记录留出动作误差，并在独立验证赛道按闭环驾驶表现选择模型。M2 从 M0 的 `selected.zip` 开始。M3 的 rollout 保存策略采样的残差及其对数概率，车辆收到的合成动作另行记录。
+视觉用玩家追尾画面的最近 4 帧 RGB（160×90），卷积网络从像素预测操作。M3 仅用于数值观测。M1、M3 可在环境准备好后直接训练。M0 在 PyTorch 中优化专家输入的负对数似然（手柄为高斯分布，键盘为两个分类分布），使用与 SB3 PPO 相同的双层 256 单元 Tanh 策略。每轮记录留出动作误差，并在独立验证赛道按闭环驾驶表现选择模型。M2 从 M0 的 `selected.zip` 开始。M3 的 rollout 保存策略采样的残差及其对数概率，车辆收到的合成动作另行记录。
 
 预算、网络优化参数、专家风格与课程配比见 [experiment.toml](experiment.toml)。正式 PPO 默认用 4 个并行环境，每次更新采集 4,096 个决策步。基础驾驶、单车提速和交通阶段分别在第 245、733 和 1,465 次更新结束，共 6,000,640 步。课程按各场景实际采到的决策帧分配。训练使用 Street 1 和四条轻量路线；两条独立路线用于验证，Pinabashi 与另两条路线用于终测。
 
 ```sh
 uv run python -m peak_racing pilot --seed 7
 uv run python -m peak_racing run-matrix --seeds 11 23 37
-uv run python -m peak_racing resume --run runs/main/m1_ppo/seed_11
+uv run python -m peak_racing resume --run runs/main/state/gamepad/m1_ppo/seed_11
 ```
 
 `pilot` 的 PPO 预算为 122 次更新，输出在 `runs/pilot`。`run-matrix` 串行执行正式组，跳过同配置的完整运行。每次验证的逐回合结果、训练指标和可恢复检查点保存在对应运行目录。重启从最近一次保存的完整更新和新的物理回合开始。训练默认使用 `--device auto`，优先选择 CUDA，未检测到 CUDA 时使用 CPU。传入 `--device cuda` 会在 CUDA 不可用时直接报错。可用 `--device cpu` 在本机检查或比较吞吐量。
@@ -68,8 +121,8 @@ uv run python -m peak_racing resume --run runs/main/m1_ppo/seed_11
 选定正式 PPO 路线后，可以从同一个预算终点创建两个分支。各分支继续训练 977 次更新，共 4,001,792 个决策步。
 
 ```sh
-uv run python -m peak_racing branch --run runs/main/m2_bc_ppo/seed_11 --opponents fixed
-uv run python -m peak_racing branch --run runs/main/m2_bc_ppo/seed_11 --opponents history
+uv run python -m peak_racing branch --run runs/main/state/gamepad/m2_bc_ppo/seed_11 --opponents fixed
+uv run python -m peak_racing branch --run runs/main/state/gamepad/m2_bc_ppo/seed_11 --opponents history
 ```
 
 历史分支使用第一轮各阶段的动作网络作为初始对手，按区块更新对手池。历史车手在 Python 环境进程中用 ONNX Runtime CPU 批量推理，残差合成和车辆物理在 Godot 中执行。采样弱对手只使用训练对局。
@@ -79,13 +132,13 @@ uv run python -m peak_racing branch --run runs/main/m2_bc_ppo/seed_11 --opponent
 评价使用固定场景种子和确定性动作。加上 `--paired-t0` 会在相同场景重跑传统车手，并记录双方都有有效圈速的配对数与圈速差。训练与评价均可分别使用 `--config`、`--project` 指定配置和模拟器。对已有运行使用其保存的实验参数。
 
 ```sh
-uv run python -m peak_racing evaluate --run runs/main/m2_bc_ppo/seed_11 --split validation --paired-t0 --output runs/validation.json
-uv run python -m peak_racing export --run runs/main/m2_bc_ppo/seed_11 --output models/m2_seed11
-uv run python -m peak_racing verify-export --model models/m2_seed11
-uv run python -m peak_racing evaluate --model models/m2_seed11 --split test --output runs/test.json
+uv run python -m peak_racing evaluate --run runs/main/state/gamepad/m2_bc_ppo/seed_11 --split validation --paired-t0 --output runs/validation.json
+uv run python -m peak_racing export --run runs/main/state/gamepad/m2_bc_ppo/seed_11 --output models/state/m2_seed11/gamepad
+uv run python -m peak_racing verify-export --model models/state/m2_seed11/gamepad
+uv run python -m peak_racing evaluate --model models/state/m2_seed11/gamepad --split test --output runs/test.json
 ```
 
-模型包包含动作网络、观测字段与尺度、方法说明、相应的验证摘要和用于复查的输入输出样本。ONNX 输入为 `float32[batch, 256]` 或 `float32[batch, 264]`，输出为 `float32[batch, 2]`。M3 输出的两个值需与同一决策帧的 T0 基础动作合成。完整字段定义见 [observation.json](simulator/observation.json)。
+模型包包含动作网络、观测字段与尺度、方法说明、相应的验证摘要和用于复查的输入输出样本。ONNX 输入为 `float32[batch, 256]` 或 `float32[batch, 264]`，输出为 `float32[batch, 2]`。M3 输出的两个值需与同一决策帧的 T0 基础动作合成。完整字段定义见 [observation.json](simulator/observation.json)。游戏导入的是 `models/` 中对应的车手文件夹。
 
 ## 上游源码
 

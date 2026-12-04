@@ -6,24 +6,169 @@ from statistics import mean, median
 import numpy as np
 
 from .env import RacingEnv
-from .scenarios import evaluation_cases
+from .scenarios import COURSES, draw_scenario, evaluation_cases
 
 
-def evaluate(cfg, project, control, predict, split, episodes):
+def straight_checks(cfg, project, predict):
+    """Test an unassisted launch and a 3-second rolling handover on each Street 1 straight."""
+    cases = []
+    with RacingEnv(cfg, project) as env:
+        gas = np.array([1, 2]) if env.keyboard else np.array([0., 1.], np.float32)
+        for origin in (0.30, 0.55, 0.975):
+            for rolling in (False, True):
+                scene = draw_scenario(cfg, "solo", 17, "train", "policy", track="street_1")
+                scene["origin"] = origin
+                obs, info = env.reset(options={"scenario": scene})
+                if rolling:
+                    for _ in range(90):
+                        obs, _, done, truncated, info = env.step(gas)
+                        if done or truncated:
+                            raise RuntimeError("Straight approach ended before handover")
+                start = info
+                lateral = peak = 0.
+                pedals = dict(gas=0, release=0, brake=0)
+                first_gas = None
+                steering = []
+                for step in range(90):
+                    obs, _, done, truncated, info = env.step(predict(obs[None])[0])
+                    steer, pedal = info["player_input"]
+                    steering.append(steer)
+                    pedals["gas" if pedal > 0 else "brake" if pedal < 0 else "release"] += 1
+                    if pedal > 0 and first_gas is None:
+                        first_gas = step / 30
+                    offset = info.get("lateral_metres")
+                    if offset is None:
+                        offset = float(obs[13] * obs[75] * 10)
+                    lateral = max(lateral, abs(offset))
+                    peak = max(peak, abs(info["executed_action"][0]))
+                    if done or truncated:
+                        break
+                progress = info["legal_metres"] - start["legal_metres"]
+                hits = info["contacts"] - start["contacts"]
+                outside = info["offtrack_seconds"] - start["offtrack_seconds"]
+                cases.append(dict(origin=origin, rolling=rolling, legal_metres=progress, contacts=hits,
+                                  offtrack_seconds=outside, peak_lateral_metres=lateral, peak_steer=peak,
+                                  first_gas_seconds=first_gas, pedals=pedals, steer=steering,
+                                  passed=progress >= (20 if rolling else 3) and hits == 0 and outside == 0))
+    return cases
+
+
+class SectorClock:
+    """Start on release for standing trials, on the line for flying laps, and at handover for corners."""
+    def __init__(self, scene, start):
+        self.corner = scene["task"] == "slow_corner"
+        self.offset = start["track_metres"] if self.corner else 0.
+        length = scene["distance"] if self.corner else start["track_length"]
+        fractions = (0.30, 0.65, 1.) if self.corner else (0.25, 0.5, 0.75, 1.)
+        self.ends = [length * f for f in fractions]
+        self.rows = []
+        self.since = None if scene["task"] == "flying_lap" else 0.
+        self.last_distance = start["track_metres"] - self.offset
+        self.last_time = start["elapsed"]
+        self.entry = self.minimum = start["forward_speed"]
+        self.brake = None
+
+    def update(self, info):
+        pos = info["track_metres"] - self.offset
+        now, speed = info["elapsed"], info["forward_speed"]
+        if self.since is None and info["lap_started"]:
+            self.since = info["lap_start"]
+            self.entry = self.minimum = speed
+        if self.since is not None and len(self.rows) < len(self.ends):
+            self.minimum = min(self.minimum, speed)
+            if self.brake is None and info["executed_action"][1] < -0.05:
+                self.brake = max(0., self.last_distance)
+            end = self.ends[len(self.rows)]
+            final_segment = len(self.rows) + 1 == len(self.ends)
+            finish = final_segment and info["success"]
+            if (pos >= end and (self.corner or not final_segment)) or finish:
+                fraction = np.clip((end - self.last_distance) / max(pos - self.last_distance, 1e-6), 0., 1.)
+                crossing = self.last_time + float(fraction) * (now - self.last_time)
+                if finish and not self.corner and info["best_lap"] is not None:
+                    crossing = info["lap_start"] + info["best_lap"]
+                self.rows.append(dict(end_metres=end, seconds=crossing - self.since, entry_mps=self.entry,
+                                      minimum_mps=self.minimum, exit_mps=speed, first_brake_metres=self.brake))
+                self.since, self.entry, self.minimum, self.brake = crossing, speed, speed, None
+        self.last_distance, self.last_time = pos, now
+
+
+def run_cases(cfg, project, control, predict, cases):
     rows = []
     with RacingEnv(cfg, project, control) as env:
-        for spec in evaluation_cases(cfg, split, episodes, control):
-            obs, _ = env.reset(options={"scenario": spec})
+        for spec in cases:
+            obs, start = env.reset(options={"scenario": spec})
+            timed = spec["task"] in ("lap", "flying_lap", "slow_corner") and "track_metres" in start
+            sectors = SectorClock(spec, start) if timed else None
+            launch_metres = None
             total, steps = 0., 0
+            parts = np.zeros(7)
             while True:
-                action = predict(obs[None])[0] if predict else np.zeros(2, np.float32)
+                action = predict(obs[None])[0] if predict else env.neutral_action
                 obs, reward, terminated, truncated, info = env.step(action)
+                if sectors is not None:
+                    sectors.update(info)
+                if spec["start"] == "stationary" and launch_metres is None and info["elapsed"] >= 3 - 1e-5:
+                    launch_metres = info["legal_metres"] - start["legal_metres"]
+                parts += info["reward_parts"]
                 total += reward
                 steps += 1
                 if terminated or truncated:
                     break
-            rows.append(dict(scenario=spec, **info, decisions=steps, episode_return=total))
+            trial_seconds = (sum(s["seconds"] for s in sectors.rows) if sectors and info["success"]
+                             and len(sectors.rows) == len(sectors.ends) else None)
+            rows.append(dict(scenario=spec, **info, decisions=steps, episode_return=total, launch_metres=launch_metres,
+                             trial_seconds=trial_seconds, episode_reward_parts=parts.tolist(),
+                             handover_mps=start.get("forward_speed"), sectors=sectors.rows if sectors else []))
     return rows
+
+
+def evaluate(cfg, project, control, predict, split, episodes, *, solo_only=False):
+    cases = evaluation_cases(cfg, split, episodes, control)
+    if solo_only:
+        cases = (s for s in cases if s["task"] in ("lap", "flying_lap"))
+    return run_cases(cfg, project, control, predict, cases)
+
+
+def corner_probes(cfg, project, control, predict, slots):
+    cases = []
+    for track in COURSES["train"]:
+        for slot in slots:
+            scene = draw_scenario(cfg, "corner", cfg["env_seed"] + slot, "train", control, track=track)
+            scene["corner_slot"] = slot
+            cases.append(scene)
+    return run_cases(cfg, project, control, predict, cases)
+
+
+def update_corner_practice(history, rows, teacher):
+    """Rank only training corners with a clean reference. Failed sections take precedence."""
+    def key(row):
+        scene = row["scenario"]
+        return scene["track"], scene["corner_slot"]
+    targets = {key(r): r for r in teacher if r["success"] and r["contacts"] == 0 and not r["offtrack_seconds"]}
+    for row in rows:
+        track, slot = key(row)
+        if row["scenario"]["split"] != "train" or track not in COURSES["train"]:
+            raise ValueError("Corner practice must use training courses")
+        ref = targets.get((track, slot))
+        if ref is None:
+            continue
+        clean = row["success"] and not row["contacts"] and not row["offtrack_seconds"]
+        history[f"{track}/{slot}"] = dict(track=track, slot=slot, clean=clean,
+                completion=min(1., row["legal_metres"] / row["scenario"]["distance"]),
+                time_ratio=row["trial_seconds"] / ref["trial_seconds"] if clean else None,
+                sector_gaps_seconds=[s["seconds"] - t["seconds"] for s, t in zip(row["sectors"], ref["sectors"])])
+    weak = [v for v in history.values() if not v["clean"] or v["time_ratio"] > 1.]
+    weak.sort(key=lambda v: (not v["clean"], 1. - v["completion"] if not v["clean"] else v["time_ratio"]), reverse=True)
+    return [(v["track"], v["slot"]) for v in weak[:3]]
+
+
+def time_trial_score(pace):
+    groups = [g for track in pace["tracks"].values() for g in track["by_task"].values()]
+    if not groups or any(not g["clean_paired_laps"] for g in groups):
+        return None
+    reliability = min(g["clean_paired_laps"] / g["cases"] for g in groups)
+    return (min(reliability, pace["thresholds"]["min_clean_lap_fraction"]),
+            -max(g["lap_ratio"] for g in groups), -mean(g["lap_ratio"] for g in groups))
 
 
 def summary(rows):
@@ -51,6 +196,54 @@ def selection_score(rows):
             -median(laps) if laps else -1e9, mean(r["legal_metres"] for r in rows))
 
 
+def pace_report(rows, teacher, thresholds, *, expected_tracks=None, straights=None):
+    def key(row):
+        s = row["scenario"]
+        return s["track"], s["task"], s["seed"]
+    reference = {key(r): r for r in teacher}
+    types = ["lap", "flying_lap"] if "max_flying_ratio" in thresholds else ["lap"]
+    by_track = defaultdict(list)
+    for row in rows:
+        if row["scenario"]["task"] in types:
+            by_track[key(row)[0]].append(row)
+    tracks = {}
+    for track in sorted(expected_tracks or by_track):
+        runs = by_track[track]
+        groups, launches = {}, []
+        for task in types:
+            cases = [r for r in runs if r["scenario"]["task"] == task]
+            ratios, split_gaps = [], defaultdict(list)
+            for r in cases:
+                target = reference.get(key(r))
+                if target is None:
+                    continue
+                if task == "lap" and target["launch_metres"] and target["launch_metres"] > 0:
+                    launches.append((r["launch_metres"] or 0) / target["launch_metres"])
+                clock = "trial_seconds" if "max_flying_ratio" in thresholds else "best_lap"
+                if not all(trial["success"] and trial.get(clock) and trial["contacts"] == 0
+                           and not trial.get("offtrack_seconds", 0) for trial in (r, target)):
+                    continue
+                ratios.append(r[clock] / target[clock])
+                for i, (ours, theirs) in enumerate(zip(r.get("sectors", []), target.get("sectors", []))):
+                    split_gaps[i].append(ours["seconds"] - theirs["seconds"])
+            ratio = median(ratios) if ratios else None
+            limit = thresholds["max_lap_ratio" if task == "lap" else "max_flying_ratio"]
+            groups[task] = dict(cases=len(cases), clean_paired_laps=len(ratios), lap_ratio=ratio,
+                                sector_gaps_seconds=[median(v) for v in split_gaps.values()],
+                                passed=bool(cases and ratio is not None and ratio <= limit and
+                                            len(ratios) / len(cases) >= thresholds["min_clean_lap_fraction"]))
+        launch = median(launches) if launches else None
+        passed = (all(g["passed"] for g in groups.values()) and len(launches) == groups["lap"]["cases"]
+                  and launch is not None and launch >= thresholds["min_launch_ratio"])
+        ratios = [g["lap_ratio"] for g in groups.values()]
+        tracks[track] = dict(cases=len(runs), clean_paired_laps=sum(g["clean_paired_laps"] for g in groups.values()),
+                             launch_ratio=launch, lap_ratio=max(ratios) if all(ratios) else None, by_task=groups, passed=passed)
+    lap_pace_passed = bool(tracks) and all(x["passed"] for x in tracks.values())
+    straight_passed = None if straights is None else bool(straights) and all(case["passed"] for case in straights)
+    return dict(ready=lap_pace_passed and straight_passed is not False, lap_pace_passed=lap_pace_passed,
+                straight_checks_passed=straight_passed, tracks=tracks, thresholds=thresholds)
+
+
 def paired_laps(rows, baseline):
     def index(group):
         return {(r["scenario"]["track"], r["scenario"]["task"], r["scenario"]["seed"]): r for r in group}
@@ -66,10 +259,16 @@ def paired_laps(rows, baseline):
                 median_fraction_faster=median(delta) if delta else None)
 
 
-def write_evaluation(output, rows, baseline=None):
+def write_evaluation(output, rows, baseline=None, straights=None, pace=None, corner_practice=None):
     path = Path(output)
     path.parent.mkdir(parents=True, exist_ok=True)
     payload: dict[str, object] = dict(results=summary(rows), episodes=rows)
+    if corner_practice is not None:
+        payload["corner_practice"] = corner_practice
+    if pace is not None:
+        payload["pace"] = pace
+    if straights is not None:
+        payload["straight_checks"] = straights
     if baseline:
         payload["paired_laps"] = paired_laps(rows, baseline)
     path.write_text(json.dumps(payload, indent=2, allow_nan=False))

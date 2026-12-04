@@ -1,0 +1,16 @@
+{
+  "physics_hz": 120,
+  "action_repeat": 4,
+  "history": 4,
+  "history_order": "oldest_to_current",
+  "reset_history": "repeat_first",
+  "width": 160,
+  "height": 90,
+  "color": "RGB8",
+  "layout": "CHW",
+  "view": "chase",
+  "action": [
+    "steering_right",
+    "accelerator_minus_brake_input"
+  ]
+}

@@ -8,7 +8,7 @@ namespace Racing.Game.Training;
 
 internal static class TrainingCourse
 {
-    public static LoopTrack Load(Node parent, string split, string id)
+    public static LoopTrack Load(Node parent, string split, string id, bool vision)
     {
         using var definitions = JsonDocument.Parse(Godot.FileAccess.GetFileAsString("res://training/courses.json"));
         var spec = definitions.RootElement.GetProperty(split).GetProperty(id);
@@ -47,7 +47,24 @@ internal static class TrainingCourse
         var road = new ConcavePolygonShape3D { Data = vertices.ToArray(), BackfaceCollision = true };
         AddGround(parent, road, "Road", Vector3.Zero);
         AddGround(parent, new BoxShape3D { Size = new Vector3(3000, 1, 3000) }, "Grass", new Vector3(0, -0.56f, 0));
+        if (vision)
+        {
+            var mesh = new ImmediateMesh();
+            mesh.SurfaceBegin(Mesh.PrimitiveType.Triangles);
+            foreach (var vertex in vertices) mesh.SurfaceAddVertex(vertex);
+            mesh.SurfaceEnd();
+            AddVisual(parent, mesh, Colors.DimGray, Vector3.Zero);
+            AddVisual(parent, new PlaneMesh { Size = new Vector2(3000, 3000) }, Colors.DarkOliveGreen, Vector3.Down * 0.06f);
+            parent.AddChild(new DirectionalLight3D { RotationDegrees = new Vector3(-55, 25, 0) });
+        }
         return track;
+    }
+
+    private static void AddVisual(Node parent, Mesh mesh, Color color, Vector3 position)
+    {
+        var material = new StandardMaterial3D { AlbedoColor = color, ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded,
+            CullMode = BaseMaterial3D.CullModeEnum.Disabled };
+        parent.AddChild(new MeshInstance3D { Mesh = mesh, MaterialOverride = material, Position = position });
     }
 
     private static void AddGround(Node parent, Shape3D shape, string surface, Vector3 position)

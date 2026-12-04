@@ -1,0 +1,26 @@
+--- a/game/input/PlayerDrivingInput.cs
++++ b/game/input/PlayerDrivingInput.cs
+@@ -12,12 +12,15 @@
+     public DriverCommand Read(VehicleState state, bool automatic, float delta)
+     {
+-        bool left = DigitalPressed("drive_left");
+-        bool right = DigitalPressed("drive_right");
+-        float axis = Input.GetAxis("drive_left", "drive_right");
++        return ReadControls(state, automatic, delta, DigitalPressed("drive_left"), DigitalPressed("drive_right"),
++            Input.GetAxis("drive_left", "drive_right"), Input.GetActionStrength("accelerate"),
++            Input.GetActionStrength("brake"), Input.GetActionStrength("handbrake"), Input.GetActionStrength("clutch"),
++            (Input.IsActionJustPressed("shift_up") ? 1 : 0) - (Input.IsActionJustPressed("shift_down") ? 1 : 0));
++    }
++
++    public DriverCommand ReadControls(VehicleState state, bool automatic, float delta, bool left, bool right,
++        float axis, float accelerate, float brakePedal, float handbrake = 0, float clutch = 0, int shift = 0)
++    {
+         float steer = steering.Update(left, right, axis, delta);
+-        int shift = (Input.IsActionJustPressed("shift_up") ? 1 : 0) - (Input.IsActionJustPressed("shift_down") ? 1 : 0);
+-        float handbrake = Input.GetActionStrength("handbrake");
+-        var (throttle, brake, direction) = MapPedals(Input.GetActionStrength("accelerate"),
+-            Input.GetActionStrength("brake"), handbrake, automatic, state.Gear);
+-        return new DriverCommand(steer, throttle, brake, handbrake, Input.GetActionStrength("clutch"), shift, direction);
++        var (throttle, brake, direction) = MapPedals(accelerate, brakePedal, handbrake, automatic, state.Gear);
++        return new DriverCommand(steer, throttle, brake, handbrake, clutch, shift, direction);
+     }

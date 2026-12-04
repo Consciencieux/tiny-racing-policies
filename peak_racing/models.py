@@ -7,10 +7,11 @@ import tempfile
 import numpy as np
 import torch
 from torch import nn
+from gymnasium import spaces
 from stable_baselines3 import PPO
 
 from .prepare import REVISION, SIM
-from .scenarios import CONTRACT, dimension
+from .scenarios import CONTRACT, VISION, IMAGE_SHAPE, dimension
 
 
 def training_device(requested):
@@ -26,18 +27,27 @@ def policy_kwargs():
 
 
 def new_ppo(env, cfg, seed, device, method):
-    model = PPO("MlpPolicy", env, seed=seed, device=device, n_steps=cfg["rollout"] // cfg["envs"],
-                learning_rate=cfg["lr_start"], policy_kwargs=policy_kwargs(), **cfg["ppo"])
+    vision = cfg.get("observation") == "vision"
+    kwargs = policy_kwargs()
+    if vision:
+        kwargs.update(features_extractor_kwargs=dict(features_dim=128), share_features_extractor=False)
+    model = PPO("CnnPolicy" if vision else "MlpPolicy", env, seed=seed, device=device, n_steps=cfg["rollout"] // cfg["envs"],
+                learning_rate=cfg["lr_start"], policy_kwargs=kwargs, **cfg["ppo"])
     if method == "m3_residual_ppo":
         layer = model.policy.action_net
         if not isinstance(layer, nn.Linear) or layer.bias is None:
             raise TypeError("M3 residual action head must be a linear layer with bias")
         nn.init.zeros_(layer.weight)
         nn.init.zeros_(layer.bias)
+        if isinstance(model.action_space, spaces.MultiDiscrete):
+            # Index 1 means "keep expert input" for each residual axis.
+            with torch.no_grad():
+                layer.bias.view(2, 3)[:, 1] = 0.1
     return model
 
 
 def copy_actor(source, dest):
+    dest.pi_features_extractor.load_state_dict(source.pi_features_extractor.state_dict())
     dest.mlp_extractor.policy_net.load_state_dict(source.mlp_extractor.policy_net.state_dict())
     dest.action_net.load_state_dict(source.action_net.state_dict())
 
@@ -45,11 +55,18 @@ def copy_actor(source, dest):
 class Actor(nn.Module):
     def __init__(self, policy):
         super().__init__()
+        self.keyboard = isinstance(policy.action_space, spaces.MultiDiscrete)
+        self.vision = len(policy.observation_space.shape) == 3
+        self.features = policy.pi_features_extractor
         self.hidden = policy.mlp_extractor.policy_net
         self.output = policy.action_net
 
     def forward(self, observation):
-        return self.output(self.hidden(observation)).clamp(-1., 1.)
+        features = self.features(observation / 255.0 if self.vision else observation)
+        output = self.output(self.hidden(features))
+        if self.keyboard:
+            return (output.reshape(-1, 2, 3).argmax(dim=2) - 1).to(output.dtype)
+        return output.clamp(-1., 1.)
 
 
 class FrozenActor:
@@ -60,7 +77,11 @@ class FrozenActor:
         if metadata.get("game_revision") != REVISION:
             raise ValueError(f"Model {path} belongs to a different Peak Racing release")
         self.control = metadata["control"]
-        if json.loads((path / "observation.json").read_text()) != CONTRACT:
+        self.input_mode = metadata.get("input_mode")
+        if self.input_mode not in ("keyboard", "gamepad"):
+            raise ValueError(f"Model {path} has no player input device")
+        self.vision = metadata.get("observation", "state") == "vision"
+        if json.loads((path / "observation.json").read_text()) != (VISION if self.vision else CONTRACT):
             raise ValueError(f"Observation contract differs in {path}")
         options = ort.SessionOptions()
         options.intra_op_num_threads = options.inter_op_num_threads = 1
@@ -77,10 +98,14 @@ class FrozenActor:
         low, high = float(out.min()), float(out.max())
         if not math.isfinite(low) or not math.isfinite(high) or max(abs(low), abs(high)) > 1:
             raise ValueError(f"Invalid action from {self.path}")
+        if self.input_mode == "keyboard":
+            if not np.array_equal(out, np.rint(out)):
+                raise ValueError("Keyboard model emitted a fractional key")
+            return out.astype(np.int64) + 1
         return out
 
 
-def export_actor(policy, method, destination, capability=None):
+def export_actor(policy, method, destination, capability=None, *, batch_id=None):
     from copy import deepcopy
     destination = Path(destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -91,21 +116,26 @@ def export_actor(policy, method, destination, capability=None):
         package.mkdir()
         actor = deepcopy(Actor(policy)).cpu().eval()
         residual = method == "m3_residual_ppo"
-        size = dimension(residual)
-        examples = np.random.default_rng(726).uniform(-2, 2, (8, size)).astype(np.float32)
+        size = math.prod(IMAGE_SHAPE) if actor.vision else dimension(residual)
+        rng = np.random.default_rng(726)
+        examples = (rng.integers(0, 256, (8, *IMAGE_SHAPE), dtype=np.uint8) if actor.vision
+                    else rng.uniform(-2, 2, (8, size))).astype(np.float32)
         x = torch.from_numpy(examples)
         with torch.no_grad():
             torch.onnx.export(actor, (x[:2],), str(package / "policy.onnx"), input_names=["observation"],
                               output_names=["action"], dynamic_shapes=({0: torch.export.Dim("batch")},),
                               opset_version=18, dynamo=True, external_data=False, verbose=False)
             reference = actor(x).numpy()
-        metadata = dict(game_revision=REVISION, method=method, control="residual" if residual else "policy", input_dim=size, action_dim=2,
+        metadata = dict(observation="vision" if actor.vision else "state", game_revision=REVISION, input_mode="keyboard" if actor.keyboard else "gamepad", method=method, control="residual" if residual else "policy", input_dim=size, action_dim=2,
                         decision_hz=CONTRACT["physics_hz"] / CONTRACT["action_repeat"],
-                        residual_scale=CONTRACT["residual_scale"] if residual else None,
+                        residual_scale=([1, 1] if actor.keyboard else CONTRACT["residual_scale"]) if residual else None,
                         base_driver="Peak Racing ComputerDriver / normal / forward only" if residual else None)
+        if batch_id is not None:
+            metadata["batch_id"] = batch_id
+            metadata["name"] = f"{batch_id}_{metadata['input_mode']}"
         (package / "model.json").write_text(json.dumps(metadata, indent=2))
         (package / "capability.json").write_text(json.dumps(capability or {}, indent=2))
-        shutil.copy2(SIM / "observation.json", package)
+        shutil.copy2(SIM / ("vision.json" if actor.vision else "observation.json"), package / "observation.json")
         np.savez(package / "reference.npz", observation=examples, action=reference)
         verify_export(package)
         package.rename(destination)
@@ -116,6 +146,9 @@ def verify_export(path):
     actor = FrozenActor(path)
     with np.load(path / "reference.npz", allow_pickle=False) as oracle:
         for count in (1, 8):
-            np.testing.assert_allclose(actor(oracle["observation"][:count]), oracle["action"][:count],
+            actions = actor(oracle["observation"][:count])
+            if actor.input_mode == "keyboard":
+                actions = actions - 1
+            np.testing.assert_allclose(actions, oracle["action"][:count],
                                        atol=1e-5, rtol=1e-5)
 

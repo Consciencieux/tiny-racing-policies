@@ -7,6 +7,7 @@ using Racing.Core.Driving;
 using Racing.Core.Racing;
 using Racing.Core.Tracks;
 using Racing.Game.Racing;
+using Racing.Game.Controls;
 using Racing.Game.Vehicles;
 using static Racing.Game.Tracks.TrackCoordinates;
 
@@ -29,7 +30,17 @@ public partial class TrainingEntry : Node3D
     private Observation[] encoders = [];
     private Vector2[] bases = [], actions = [];
     private string[] controls = [];
-    private int warmup, ticks, laps;
+    private PlayerDrivingInput[] inputs = [];
+    private DriverCommand[] commands = [];
+    private static readonly Color[] Paint = [new("e8a42b"), new("d54e43"), new("4b8ac1"), new("e1e4e1"),
+        new("8caa6b"), new("615778"), new("d68152"), new("b0b5b5")];
+    private bool keyboard, vision, fixedOpponents;
+    private readonly Dictionary<int, (DriverView View, ChaseCamera Chase)> cameras = [];
+    private Vector2 previousCommand;
+    private int warmup, ticks, laps, approachTicks = -1;
+    private bool rolling, retryingApproach;
+    private JsonElement rollingScene;
+    private int[] cornerEntries = [];
     private float limit, goal;
     private bool active, waitingForReset = true;
     private RouteProgress[] routes = [];
@@ -40,11 +51,13 @@ public partial class TrainingEntry : Node3D
         {
             ProcessPhysicsPriority = -100;
             if (Engine.PhysicsTicksPerSecond != Observation.Hz) throw new InvalidDataException("Expected 120 Hz physics");
-            int port = int.Parse(OS.GetCmdlineUserArgs().Single());
+            var args = OS.GetCmdlineUserArgs();
+            int port = int.Parse(args[0]);
+            vision = args.Contains("vision");
             socket = new TcpClient("127.0.0.1", port) { NoDelay = true };
             input = new StreamReader(socket.GetStream(), Encoding.UTF8);
             output = new StreamWriter(socket.GetStream(), new UTF8Encoding(false)) { AutoFlush = true };
-            Send(new { ready = true, physics_hz = Observation.Hz, repeat = Observation.Repeat });
+            Send(new { ready = true, vision, timed_trials = true, physics_hz = Observation.Hz, repeat = Observation.Repeat });
         }
         catch (Exception e) { Fail(e); }
     }
@@ -68,8 +81,34 @@ public partial class TrainingEntry : Node3D
             {
                 if (--warmup > 0) return;
                 Refresh(establish: true);
-                score = new EpisodeScore(cars[0], task, cars.Length, goal, limit);
-                Reply(reset: true);
+                if (rolling)
+                {
+                    approachTicks = 0;
+                    DriveApproach();
+                    return;
+                }
+                BeginEpisode();
+            }
+            else if (approachTicks >= 0)
+            {
+                var car = cars[0];
+                var projection = track.Project(ToNumerics(car.Body.GlobalPosition), field[0].Track.Segment);
+                field[0] = TrafficCar.Observe(track, car, projection);
+                if (track.SignedDistance(projection.Along, 0) > 4 && approachTicks < 20 * Observation.Hz)
+                {
+                    DriveApproach();
+                    return;
+                }
+                if (approachTicks >= 20 * Observation.Hz || field[0].Speed < 5 || projection.Along < track.Length / 2
+                    || Math.Abs(projection.Lateral) >= track.Width / 2 || car.TouchesWall())
+                {
+                    if (retryingApproach)
+                        throw new InvalidOperationException("No clean rolling handover on " + courseKey);
+                    ResetEpisode(rollingScene, retryApproach: true);
+                    return;
+                }
+                Refresh(establish: true);
+                BeginEpisode();
             }
             else if (active)
             {
@@ -80,7 +119,11 @@ public partial class TrainingEntry : Node3D
                 Refresh(establish: false);
                 score.Tick(track, rules, field, validBefore, alreadyFinished, learnerOutside, routes[0], (float)delta);
                 ticks++;
-                if (ticks < Observation.Repeat && score.End.Length == 0) return;
+                if (ticks < Observation.Repeat && score.End.Length == 0)
+                {
+                    ApplyHeldInputs();
+                    return;
+                }
                 active = false;
                 waitingForReset = score.End.Length != 0;
                 Reply(reset: false);
@@ -104,9 +147,50 @@ public partial class TrainingEntry : Node3D
         catch (Exception e) { Fail(e); }
     }
 
-    private void ResetEpisode(JsonElement spec)
+    private void DriveApproach()
+    {
+        if (approachTicks % Observation.Repeat == 0)
+        {
+            var target = drivers[0].Drive(track, cars[0], field, 0, (float)Observation.Repeat / Observation.Hz, false);
+            actions[0] = ExpertInput(0, target.Clamped());
+        }
+        ApplyHeldInputs();
+        approachTicks++;
+    }
+
+    private void BeginEpisode()
+    {
+        approachTicks = -1;
+        score = new EpisodeScore(cars[0], task, cars.Length, goal, limit);
+        Reply(reset: true);
+    }
+
+    // Use the game's existing centerline curvature. Separate peaks so each slot denotes a distinct corner.
+    private static int[] CornerEntries(LoopTrack course)
+    {
+        var peaks = new List<float>();
+        var nodes = Enumerable.Range(0, course.Count).ToArray();
+        float Bend(int i)
+        {
+            float s = course.DistanceAt(i);
+            return Math.Abs(course.CurvatureAt(s - 6).Curvature) + Math.Abs(course.CurvatureAt(s).Curvature)
+                + Math.Abs(course.CurvatureAt(s + 6).Curvature);
+        }
+        foreach (int node in nodes.OrderByDescending(Bend))
+        {
+            float s = course.DistanceAt(node);
+            if (peaks.Any(p => Math.Abs(course.SignedDistance(p, s)) < Math.Min(100, course.Length / 8))) continue;
+            peaks.Add(s);
+            if (peaks.Count == 3) break;
+        }
+        return peaks.Select(apex => nodes.MinBy(i =>
+            Math.Abs(course.SignedDistance(course.DistanceAt(i), apex - 45)))).ToArray();
+    }
+
+    private void ResetEpisode(JsonElement spec, bool retryApproach = false)
     {
         if (grid != null) { RemoveChild(grid); grid.Free(); }
+        cameras.Clear();
         string id = spec.GetProperty("track").GetString()!;
         string split = spec.GetProperty("split").GetString()!;
         if (courseKey != split + "/" + id)
@@ -114,12 +198,18 @@ public partial class TrainingEntry : Node3D
             if (course != null) { RemoveChild(course); course.Free(); }
             course = new Node3D();
             AddChild(course);
-            geometry = TrainingCourse.Load(course, split, id);
+            geometry = TrainingCourse.Load(course, split, id, vision);
+            cornerEntries = CornerEntries(geometry);
             courseKey = split + "/" + id;
         }
         // Rotate the start gate along the same closed geometry for local starts.
         int origin = (int)(spec.GetProperty("origin").GetDouble() * geometry.Count);
         task = spec.GetProperty("task").GetString()!;
+        rolling = spec.GetProperty("start").GetString() == "rolling";
+        retryingApproach = retryApproach;
+        if (rolling) rollingScene = spec;
+        approachTicks = -1;
+        if (task == "slow_corner") origin = cornerEntries[spec.GetProperty("corner_slot").GetInt32()];
         if (task is "pass_bend" or "pass_straight")
         {
             // The pass should meet a bend or a straight in the first 80 metres.
@@ -141,11 +231,21 @@ public partial class TrainingEntry : Node3D
         if (goal <= 0) goal = laps * track.Length;
         limit = spec.GetProperty("seconds").GetSingle();
         if (limit <= 0) limit = Math.Max(120, goal / 8);
+        fixedOpponents = spec.TryGetProperty("fixed_opponents", out var fixedMode) && fixedMode.GetBoolean();
+        keyboard = spec.GetProperty("input_mode").GetString() switch
+        {
+            "keyboard" => true, "gamepad" => false, _ => throw new InvalidDataException("Unknown input device")
+        };
         var entries = spec.GetProperty("grid").EnumerateArray().ToArray();
         var rng = new Random(spec.GetProperty("seed").GetInt32());
         int n = entries.Length;
+        if (rolling && (n != 1 || task is not ("flying_lap" or "slow_corner")))
+            throw new InvalidDataException("Rolling starts require a solo timed trial");
         grid = new Node3D();
         AddChild(grid);
+        inputs = new PlayerDrivingInput[n];
+        commands = new DriverCommand[n];
+        previousCommand = Vector2.Zero;
         routes = new RouteProgress[n];
         cars = new VehicleHandle[n]; field = new TrafficCar[n]; drivers = new ComputerDriver[n];
         bases = new Vector2[n]; actions = new Vector2[n]; encoders = new Observation[n]; controls = new string[n];
@@ -153,17 +253,25 @@ public partial class TrainingEntry : Node3D
         {
             var entry = entries[i];
             float along = entry.GetProperty("along").GetSingle(), lane = entry.GetProperty("lane").GetSingle();
+            if (rolling) along = -Math.Min(retryApproach ? 25 : 70, track.Length / 5);
             var forward = ToGodot(track.DirectionAt(along));
             var position = ToGodot(track.PointAt(along)) + forward.Cross(Vector3.Up).Normalized() * lane + Vector3.Up * 0.6f;
             var yaw = entry.GetProperty("yaw").GetSingle();
             var pose = new Transform3D(Basis.LookingAt(forward, Vector3.Up).Rotated(Vector3.Up, yaw), position);
-            var car = VehicleFactory.Create(grid, $"Car{i}", pose, Colors.White, false);
+            var color = vision ? Paint[i % Paint.Length] : Colors.White;
+            var car = VehicleFactory.Create(grid, $"Car{i}", pose, color, vision && i == 0);
             foreach (var child in car.Body.GetChildren().OfType<AudioStreamPlayer3D>()) child.Free();
             car.SetAssists(true, true, true, true);
             car.ApplyInput(new DriverCommand(0, 0, 1));
             car.Body.MaxContactsReported = 16;
             cars[i] = car;
+            inputs[i] = new PlayerDrivingInput();
             controls[i] = entry.GetProperty("control").GetString()!;
+            if (vision && (i == 0 || controls[i] == "policy"))
+            {
+                var view = new DriverView(grid);
+                cameras[i] = (view, new ChaseCamera(view.Camera));
+            }
             var slots = Enumerable.Repeat(-1, 7).ToArray();
             for (int j = 0, slot = 0; j < n; j++) if (i != j) slots[slot++] = j;
             rng.Shuffle(slots);
@@ -217,6 +325,7 @@ public partial class TrainingEntry : Node3D
 
     private void Reply(bool reset)
     {
+        var images = new Dictionary<int, byte[]>();
         var observations = new Dictionary<int, float[]>();
         for (int i = 0; i < cars.Length; i++)
         {
@@ -224,9 +333,18 @@ public partial class TrainingEntry : Node3D
             {
                 var cmd = drivers[i].Drive(track, cars[i], field, i, (float)Observation.Repeat / Observation.Hz,
                     rules.Get(cars[i].Id).Finished).Clamped();
-                bases[i] = new Vector2(cmd.Steering, cmd.Throttle - cmd.Brake);
+                bases[i] = ExpertInput(i, cmd);
             }
             if (i != 0 && controls[i] is "expert" or "parked") continue;
+            if (vision)
+            {
+                var (view, chase) = cameras[i];
+                float delta = (float)Observation.Repeat / Observation.Hz;
+                chase.SampleMotion(cars[i].Body, delta);
+                chase.Update(cars[i], DrivingView.Chase, delta);
+                images[i] = view.Capture();
+                continue;
+            }
             bool skill = score.Skill;
             observations[i] = encoders[i].Encode(track, cars, field, i, skill && cars.Length > 1 ? (i == 0 ? 1 : 0) : -1,
                 skill ? 0 : cars.Length == 1 ? -1 : 1, (float)score.TimeLeft(rules.Elapsed),
@@ -235,19 +353,25 @@ public partial class TrainingEntry : Node3D
                 controls[i] == "residual" ? drivers[i] : null, bases[i]);
         }
         var p = rules.Get(cars[0].Id);
-        Send(new { observations, reward = score.Parts.Sum(), terminated = score.End.Length > 0,
+        if (!reset && !p.Finished)
+            score.ScoreActionChange(new Vector2(commands[0].Steering, commands[0].Throttle - commands[0].Brake), previousCommand);
+        Send(new { observations, images, reward = score.Parts.Sum(), terminated = score.End.Length > 0,
             info = new { physics_steps = reset ? 0 : ticks, end_reason = score.End, success = score.Success,
+                lateral_metres = field[0].Track.Lateral, forward_speed = cars[0].ReadState().ForwardSpeed,
+                track_metres = p.Distance, track_length = track.Length, lap_started = p.Started, lap_start = p.LapStart,
                 elapsed = rules.Elapsed, rank = rules.PositionOf(cars[0].Id), laps = Math.Max(0, p.LapCount - 1), valid_laps = p.ValidLaps,
                 penalty_seconds = p.PenaltyTime, result_seconds = p.Finished ? p.ResultTime : (double?)null,
                 best_lap = double.IsFinite(p.BestLap) ? p.BestLap : (double?)null, contacts = score.Contacts,
                 major_contacts = score.MajorContacts, legal_metres = score.Metres, offtrack_seconds = score.Offtrack,
                 clean_pass = score.CleanPass, reward_parts = score.Parts,
-                executed_action = new[] { actions[0].X, actions[0].Y } } });
+                player_input = new[] { actions[0].X, actions[0].Y },
+                drive_direction = (int)commands[0].Direction,
+                executed_action = new[] { commands[0].Steering, commands[0].Throttle - commands[0].Brake } } });
     }
 
     private void Apply(JsonElement requested)
     {
-        var previous = actions[0];
+        previousCommand = new Vector2(commands[0].Steering, commands[0].Throttle - commands[0].Brake);
         for (int i = 0; i < cars.Length; i++)
         {
             var action = bases[i];
@@ -258,16 +382,50 @@ public partial class TrainingEntry : Node3D
                 var network = new Vector2(a[0].GetSingle(), a[1].GetSingle());
                 if (!network.IsFinite() || Math.Abs(network.X) > 1 || Math.Abs(network.Y) > 1)
                     throw new InvalidDataException("Policy action out of range");
-                action = controls[i] == "policy" ? network : (action + network *
-                    new Vector2(Observation.ResidualScale[0], Observation.ResidualScale[1])).Clamp(-Vector2.One, Vector2.One);
+                if (keyboard && (network.X != MathF.Round(network.X) || network.Y != MathF.Round(network.Y)))
+                    throw new InvalidDataException("Expected discrete keyboard input");
+                var residualScale = keyboard ? Vector2.One : new Vector2(Observation.ResidualScale[0], Observation.ResidualScale[1]);
+                action = controls[i] == "policy" ? network : (action + network * residualScale).Clamp(-Vector2.One, Vector2.One);
             }
             if (i == 0 && rules.Get(cars[i].Id).Finished) action = Vector2.Zero;
-            cars[i].ApplyInput(new DriverCommand(action.X, Math.Max(0, action.Y), Math.Max(0, -action.Y)));
             actions[i] = action;
         }
-        score.Begin(actions[0], previous);
+        score.Begin();
+        ApplyHeldInputs();
         ticks = 0;
         active = true;
+    }
+
+    // Convert the expert's desired wheel/pedal command into a device request before recording a demonstration.
+    private Vector2 ExpertInput(int i, DriverCommand target)
+    {
+        float pedal = target.Throttle - target.Brake;
+        if (cars[i].ReadState().Gear < 0)
+            pedal = 1; // The player's accelerator requests a return to forward at a stop.
+        else if (pedal > 0)
+            pedal = MathF.Sqrt(pedal);
+        if (!UsesKeyboard(i)) return new Vector2(target.Steering, pedal);
+
+        // Release near straight ahead. Otherwise tap towards the target and use feedback from the last tick.
+        float steer = Math.Abs(target.Steering) < 0.02f ? 0 : Math.Sign(target.Steering - commands[i].Steering);
+        return new Vector2(steer, MathF.Round(pedal, MidpointRounding.AwayFromZero));
+    }
+
+    private bool UsesKeyboard(int index) => keyboard && (index == 0 || !fixedOpponents || controls[index] != "expert");
+
+    private void ApplyHeldInputs()
+    {
+        for (int i = 0; i < cars.Length; i++)
+        {
+            var held = actions[i];
+            bool keys = UsesKeyboard(i);
+            // Obstacles are stationary fixtures. Hold the original service brake without a driver.
+            commands[i] = controls[i] == "parked" ? new DriverCommand(0, 0, 1) :
+                inputs[i].ReadControls(cars[i].ReadState(), true, 1f / Observation.Hz,
+                    keys && held.X < 0, keys && held.X > 0, keys ? 0 : held.X,
+                    Math.Max(0, held.Y), Math.Max(0, -held.Y));
+            cars[i].ApplyInput(commands[i]);
+        }
     }
 
     public override void _ExitTree() => socket?.Dispose();

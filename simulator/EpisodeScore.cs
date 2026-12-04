@@ -28,7 +28,7 @@ internal sealed class EpisodeScore
     public int Contacts { get; private set; }
     public int MajorContacts { get; private set; }
     public bool CleanPass { get; private set; }
-    public bool Skill => task is "pass_straight" or "pass_bend" or "follow" or "side_by_side" or "obstacle" or "recovery";
+    public bool Skill => task is "slow_corner" or "pass_straight" or "pass_bend" or "follow" or "side_by_side" or "obstacle" or "recovery";
 
     public EpisodeScore(VehicleHandle car, string task, int count, float goal, double limit)
     {
@@ -40,9 +40,10 @@ internal sealed class EpisodeScore
         motion.Enqueue((0, 0));
     }
 
-    public void Begin(Vector2 action, Vector2 previous)
+    public void Begin() => Array.Clear(Parts);
+
+    public void ScoreActionChange(Vector2 action, Vector2 previous)
     {
-        Array.Clear(Parts);
         Parts[4] = -0.002f * action.DistanceSquaredTo(previous);
     }
 
@@ -126,7 +127,7 @@ internal sealed class EpisodeScore
             {
                 "pass_straight" or "pass_bend" or "obstacle" => CleanPass,
                 "follow" => followed && Contacts == 0 && track.SignedDistance(own.Track.Along, field[1].Track.Along) is > 0 and < 35,
-                "side_by_side" => Contacts == 0,
+                "side_by_side" or "slow_corner" => Contacts == 0,
                 "recovery" => Math.Abs(own.Track.Lateral) < track.Width / 3,
                 _ => true
             };
