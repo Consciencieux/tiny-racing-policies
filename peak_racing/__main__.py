@@ -24,7 +24,8 @@ def parser():
                         help="auto uses CUDA or Metal when available, otherwise CPU")
     batch = sub.add_parser("batch", parents=[device], help="train one or both devices under one batch")
     batch.add_argument("--input-mode", choices=["gamepad", "keyboard", "both"])
-    batch.add_argument("--observation", choices=["state", "vision"])
+    batch.add_argument("--observation", choices=["state", "vision", "both"])
+    batch.add_argument("--jobs", type=int, choices=(1, 2, 4))
     batch.add_argument("--baseline-batch", type=Path)
     batch.add_argument("--method", choices=METHODS)
     batch.add_argument("--seed", type=int)
@@ -36,7 +37,8 @@ def parser():
     batch.add_argument("--resume", type=Path, help="resume an existing batch directory")
 
     start = sub.add_parser("start", parents=[device], help="show the training panel, then train or check")
-    start.add_argument("--observation", choices=["state", "vision"])
+    start.add_argument("--observation", choices=["state", "vision", "both"])
+    start.add_argument("--jobs", type=int, choices=(1, 2, 4))
     start.add_argument("--input-mode", choices=["gamepad", "keyboard", "both"])
     start.add_argument("--method", choices=METHODS)
     start.add_argument("--seed", type=int)
@@ -99,24 +101,21 @@ def launch_batch(args, cfg, project):
     modes = (("keyboard", "gamepad") if args.input_mode == "both"
              else (args.input_mode,) if args.input_mode else None)
     if args.resume:
-        if (any(value is not None for value in (args.config, args.project, args.runs, args.method, args.seed, args.bc_batch, args.baseline_batch, args.observation))
+        if (any(value is not None for value in (args.config, args.project, args.runs, args.method, args.seed, args.bc_batch, args.baseline_batch))
                 or args.pilot):
             raise ValueError("--resume uses the existing batch configuration")
-        run_batch(args.resume, args.device, modes)
+        run_batch(args.resume, args.device, modes, observation=args.observation, jobs=args.jobs)
         return
     seed = args.seed if args.seed is not None else (7 if args.pilot else 11)
     if seed < 0:
         raise ValueError("--seed must be non-negative")
     cfg["observation"] = args.observation or cfg.get("observation", "state")
     method = args.method or "m2_bc_ppo"
-    if args.baseline_batch and args.config is None:
-        # A continuation keeps the reference run's rollout length per environment.
-        reference = json.loads((args.baseline_batch / "experiment.json").read_text())
-        cfg["envs"] = reference["cfg"]["envs"]
     if args.bc_batch and method != "m2_bc_ppo":
         raise ValueError("--bc-batch is only used by m2_bc_ppo")
     batch = create_batch(args.runs or ROOT / "runs", cfg, project, method, seed,
-                         modes or (cfg["input_mode"],), pilot=args.pilot, bc_batch=args.bc_batch, baseline_batch=args.baseline_batch)
+                         modes or (cfg["input_mode"],), pilot=args.pilot, bc_batch=args.bc_batch, baseline_batch=args.baseline_batch,
+                         jobs=args.jobs, inherit_baseline_width=bool(args.baseline_batch and args.config is None))
     run_batch(batch, args.device)
 
 
@@ -147,7 +146,7 @@ def main():
         args.device = training_device(args.device)
     if args.command == "batch":
         from .scenarios import config
-        cfg = config(args.config, observation=args.observation)
+        cfg = {} if args.resume else config(args.config, observation=args.observation)
         try:
             launch_batch(args, cfg, project)
         except ValueError as error:

@@ -9,6 +9,8 @@ import platform
 import random
 import time
 from collections import Counter
+from contextlib import ExitStack
+from filelock import FileLock
 from functools import partial
 from importlib.metadata import version
 
@@ -157,7 +159,10 @@ def show_progress(current, total, detail):
     ratio = 0 if total <= 0 else min(1.0, current / total)
     line = f"{current}/{total} [{_bar(ratio)}] {ratio * 100:5.1f}%  {detail}"
     stream = sys.stdout
-    if stream.isatty():
+    label = os.environ.get("PEAK_RACING_DRIVER")
+    if label:
+        line = f"[{label}] {line}"
+    if stream.isatty() and not label:
         width = _display_width(line)
         print("\r" + line + " " * max(0, _progress_width - width), end="", flush=True)
         _progress_width = width
@@ -294,6 +299,20 @@ def next_pass_streak(previous, pace_ready, rows, target):
 
 
 def assess(run, spec, model: TrainedPPO, update, *, kind="full"):
+    with ExitStack() as stack:
+        return _assess(run, spec, model, update, kind, stack)
+
+
+def _claim_validation_slot(cfg, stack):
+    if not cfg.get("validation_lock"):
+        return 0.
+    before = time.perf_counter()
+    stack.enter_context(FileLock(cfg["validation_lock"]))
+    return time.perf_counter() - before
+
+
+def _assess(run, spec, model: TrainedPPO, update, kind, stack):
+    wait_seconds = _claim_validation_slot(spec["cfg"], stack) if kind == "full" else 0.
     started = time.perf_counter()
     cfg, project = spec["cfg"], spec["project"]
     control = "residual" if spec["method"] == "m3_residual_ppo" else "policy"
@@ -345,7 +364,8 @@ def assess(run, spec, model: TrainedPPO, update, *, kind="full"):
 
     def timing(rows):
         probes = list(straights or []) + corner_runs + teacher_runs
-        return dict(seconds=time.perf_counter() - started, episodes=len(rows), decisions=sum(r["decisions"] for r in rows),
+        return dict(seconds=time.perf_counter() - started, wait_seconds=wait_seconds,
+                    episodes=len(rows), decisions=sum(r["decisions"] for r in rows),
                     workers=usage.get("workers", 0), case_seconds=model_seconds, straight_seconds=straight_seconds,
                     teacher_seconds=teacher_seconds, teacher_source=teacher_source, corner_seconds=corner_seconds,
                     total_episodes=model_episodes + len(probes),
@@ -375,6 +395,8 @@ def assess(run, spec, model: TrainedPPO, update, *, kind="full"):
                 return False
             if validation_block_size(cfg) is None:
                 completed.clear()
+        wait_seconds = _claim_validation_slot(cfg, stack)
+        started += wait_seconds
     remaining = [s for s in cases if s["seed"] not in completed]
     completed.update((r["scenario"]["seed"], r) for r in replay(remaining))
     rows = [completed[s["seed"]] for s in cases]
@@ -750,7 +772,6 @@ def train_ppo(run, spec, device, resume):
 
 
 def execute(run, device, resume=False):
-    from filelock import FileLock
     run = Path(run)
     spec = read_run(run)
     torch.set_num_threads(1)
