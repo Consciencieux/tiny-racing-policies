@@ -1,6 +1,7 @@
 input_mode = "gamepad"
 env_seed = 743981
 envs = { state = 8, vision = 4 }
+sampling_env_budget = 8
 rollout = 4096
 updates = [245, 733, 1465]
 pilot_updates = [20, 61, 122]

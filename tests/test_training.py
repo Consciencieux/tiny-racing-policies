@@ -160,7 +160,7 @@ class TrainingContracts(unittest.TestCase):
                 path = Path(work) / method
                 export_actor(model.policy, method, path, batch_id="batch_123")
                 metadata = json.loads((path / "model.json").read_text())
-                self.assertEqual(metadata["name"], "batch_123_keyboard")
+                self.assertEqual(metadata["name"], "batch_123_state_keyboard")
                 self.assertEqual(metadata["batch_id"], "batch_123")
                 np.testing.assert_array_equal(FrozenActor(path)(observations),
                                               model.predict(observations, deterministic=True)[0])
@@ -200,7 +200,9 @@ class TrainingContracts(unittest.TestCase):
                     self.assertTrue(restored.policy.optimizer.state)
                     np.testing.assert_allclose(restored.predict(images, deterministic=True)[0], optimized, atol=1e-5)
                     package = filename.with_suffix("")
-                    export_actor(restored.policy, "m2_bc_ppo", package)
+                    export_actor(restored.policy, "m2_bc_ppo", package, batch_id="batch_123")
+                    self.assertEqual(json.loads((package / "model.json").read_text())["name"],
+                                     f"batch_123_vision_{mode}")
                     actor = FrozenActor(package)
                     for count in (1, 4):
                         np.testing.assert_allclose(actor(images[:count]), optimized[:count], atol=1e-5)

@@ -150,6 +150,10 @@ class FrozenActor:
         return out
 
 
+def model_name(batch_id: str, observation: str, input_mode: str) -> str:
+    return f"{batch_id}_{observation}_{input_mode}"
+
+
 def export_actor(policy, method, destination, capability=None, *, batch_id=None):
     from copy import deepcopy
     destination = Path(destination)
@@ -171,13 +175,16 @@ def export_actor(policy, method, destination, capability=None, *, batch_id=None)
                               output_names=["action"], dynamic_shapes=({0: torch.export.Dim("batch")},),
                               opset_version=18, dynamo=True, external_data=False, verbose=False)
             reference = actor(x).numpy()
-        metadata = dict(observation="vision" if actor.vision else "state", game_revision=REVISION, input_mode="keyboard" if actor.keyboard else "gamepad", method=method, control="residual" if residual else "policy", input_dim=size, action_dim=2,
+        observation = "vision" if actor.vision else "state"
+        input_mode = "keyboard" if actor.keyboard else "gamepad"
+        metadata = dict(observation=observation, game_revision=REVISION, input_mode=input_mode,
+                        method=method, control="residual" if residual else "policy", input_dim=size, action_dim=2,
                         decision_hz=CONTRACT["physics_hz"] / CONTRACT["action_repeat"],
                         residual_scale=([1, 1] if actor.keyboard else CONTRACT["residual_scale"]) if residual else None,
                         base_driver="Peak Racing ComputerDriver / normal / forward only" if residual else None)
         if batch_id is not None:
             metadata["batch_id"] = batch_id
-            metadata["name"] = f"{batch_id}_{metadata['input_mode']}"
+            metadata["name"] = model_name(batch_id, observation, input_mode)
         (package / "model.json").write_text(json.dumps(metadata, indent=2))
         (package / "capability.json").write_text(json.dumps(capability or {}, indent=2))
         shutil.copy2(SIM / ("vision.json" if actor.vision else "observation.json"), package / "observation.json")
