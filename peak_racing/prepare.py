@@ -9,7 +9,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parent.parent
 SIM = ROOT / "simulator"
-DEFAULT_PROJECT = ROOT / ".racing" / "player-world"
+DEFAULT_PROJECT = ROOT / ".racing" / "player-world-v3"
 RELEASE = "v0.1.0"
 REVISION = "766674bf53ca46adeb944fc57acec41b3004532e"
 
@@ -59,7 +59,7 @@ def _build(source, output):
             tree.extractall(output, filter="data")
     # git apply rejects CRLF. Windows checkouts rewrite the patch that way.
     patch = b"".join((SIM / name).read_bytes().replace(b"\r\n", b"\n")
-                     for name in ("expert.patch", "player-input.patch"))
+                     for name in ("expert.patch", "player-input.patch", "chase-camera.patch"))
     handle = tempfile.NamedTemporaryFile(delete=False, suffix=".patch")
     normalized = handle.name
     handle.write(patch)

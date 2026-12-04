@@ -37,8 +37,24 @@ class BatchContracts(unittest.TestCase):
                 run_batch(batch, "cpu")
             self.assertEqual(visited, [("keyboard", False), ("gamepad", False)])
             for mode in ("keyboard", "gamepad"):
-                self.assertEqual((root / "models" / batch.name / mode / "policy.onnx").read_bytes(), mode.encode())
+                self.assertEqual((root / "models/state" / batch.name / mode / "policy.onnx").read_bytes(), mode.encode())
                 self.assertFalse((batch / mode / "model").exists())
+
+    def test_timed_curriculum_recollects_old_automatic_demonstrations(self):
+        with tempfile.TemporaryDirectory() as work, patch("peak_racing.train.read_simulation", return_value={}):
+            root = Path(work)
+            cfg = config()
+            data = root / "data/demos/gamepad"
+            data.mkdir(parents=True)
+            manifest = dict(input_mode="gamepad")
+            with patch("peak_racing.batch.ROOT", root):
+                (data / "manifest.json").write_text(json.dumps(manifest))
+                batch = create_batch(root, cfg, root, "m2_bc_ppo", 11, ("gamepad",))
+                self.assertNotIn("dataset_id", json.loads((batch / "experiment.json").read_text())["devices"]["gamepad"])
+                manifest["mixture"] = cfg["mix"]["demos"]
+                (data / "manifest.json").write_text(json.dumps(manifest))
+                other = create_batch(root, cfg, root, "m2_bc_ppo", 11, ("gamepad",))
+                self.assertIn("dataset_id", json.loads((other / "experiment.json").read_text())["devices"]["gamepad"])
 
     def test_resume_only_named_device_and_recovers_an_unstarted_device(self):
         with tempfile.TemporaryDirectory() as work, patch("peak_racing.train.read_simulation", return_value={}):

@@ -1,0 +1,138 @@
+diff --git a/game/racing/ChaseCamera.cs b/game/racing/ChaseCamera.cs
+index d232eff..fe54f34 100644
+--- a/game/racing/ChaseCamera.cs
++++ b/game/racing/ChaseCamera.cs
+@@ -5,6 +5,18 @@ namespace Racing.Game.Racing;
+
+ public sealed class ChaseCamera
+ {
++    // 赛车里常见的 G 力镜头：减速时靠近，加速时略后退，横向加速度把机位抛向弯外。
++    private const float LongitudinalLimit = 12f;
++    private const float LateralLimit = 8f;
++    private const float BrakePull = 0.30f;
++    private const float AccelStretch = 0.15f;
++    private const float ChaseSide = 0.20f;
++    private const float ChaseLook = 0.35f;
++    private const float ChaseRoll = 1.5f * MathF.PI / 180f;
++    private const float BrakeFovPull = 3f;
++    private const float MountedScale = 0.5f;
++    private const float CockpitSide = 0.045f;
++
+     private readonly Camera3D camera;
+     private readonly ShapeCast3D clearance = new()
+     {
+@@ -20,25 +32,66 @@ public sealed class ChaseCamera
+     private bool snap = true;
+     private SubViewport? mirrorView;
+     private Camera3D? mirrorCamera;
++    private Vector3 previousVelocity;
++    private bool hasVelocity;
++    private float targetForward;
++    private float targetLateral;
++    private float forwardG;
++    private float lateralG;
++    private float shownSpeedFov;
+
+     public ChaseCamera(Camera3D camera) => this.camera = camera;
+
+     public void SnapNext() => snap = true;
+
++    public void ResetMotion()
++    {
++        SnapNext();
++        hasVelocity = false;
++        targetForward = 0;
++        targetLateral = 0;
++        forwardG = 0;
++        lateralG = 0;
++    }
++
++    public void SampleMotion(RigidBody3D car, float delta)
++    {
++        Vector3 velocity = car.LinearVelocity;
++        if (!hasVelocity || delta <= 0f || delta > 0.05f)
++        {
++            previousVelocity = velocity;
++            hasVelocity = true;
++            return;
++        }
++
++        // 先对世界速度差分，再转入车体。稳定过弯时车体速度几乎不变，横向加速度只留在世界速度的转向里。车头朝 -Z。
++        Vector3 accel = car.GlobalBasis.Inverse() * ((velocity - previousVelocity) / delta);
++        previousVelocity = velocity;
++        targetForward = Math.Clamp(-accel.Z, -LongitudinalLimit, LongitudinalLimit);
++        targetLateral = Math.Clamp(accel.X, -LateralLimit, LateralLimit);
++    }
++
+     public void Update(VehicleHandle player, DrivingView mode, float delta)
+     {
+         RigidBody3D car = player.Body;
+         Transform3D pose = car.GetGlobalTransformInterpolated();
+         float smoothing = 1 - MathF.Exp(-delta * 7);
++        float gBlend = snap ? 1 : smoothing;
++        forwardG = Mathf.Lerp(forwardG, targetForward, gBlend);
++        lateralG = Mathf.Lerp(lateralG, targetLateral, gBlend);
+         var visual = car.GetNode<VehicleVisual>("Visual");
+         if (mode == DrivingView.Chase)
+             Follow(car, pose, visual.GetCameraAnchor(mode).Position, smoothing);
+-        else
++        else if (mode == DrivingView.Cockpit)
+             camera.GlobalTransform = visual.GetCameraAnchor(mode).GetGlobalTransformInterpolated();
++        else
++            Mount(visual.GetCameraAnchor(mode).GetGlobalTransformInterpolated());
+
++        camera.HOffset = mode == DrivingView.Cockpit ? SideShift(CockpitSide) : 0;
+         UpdateCockpit(player, visual, mode == DrivingView.Cockpit);
+-        float fov = mode == DrivingView.Cockpit ? 65 : 65 + Math.Clamp(car.LinearVelocity.Length() * 0.25f, 0, 10);
+-        camera.Fov = snap ? fov : Mathf.Lerp(camera.Fov, fov, smoothing);
++        float speedFov = mode == DrivingView.Cockpit ? 0 : Math.Clamp(car.LinearVelocity.Length() * 0.25f, 0, 10);
++        shownSpeedFov = snap ? speedFov : Mathf.Lerp(shownSpeedFov, speedFov, smoothing);
++        camera.Fov = 65 + shownSpeedFov - BrakeZoom(mode, forwardG);
+         snap = false;
+     }
+
+@@ -94,6 +147,7 @@ public sealed class ChaseCamera
+         }
+
+         Vector3 forward = Vector3.Forward.Rotated(Vector3.Up, heading);
++        Vector3 right = Vector3.Right.Rotated(Vector3.Up, heading);
+         Vector3 pivot = pose.Origin + Vector3.Up * 1.4f;
+         Vector3 desired = pose.Origin + anchor.Rotated(Vector3.Up, heading);
+         Vector3 offset = desired - pivot;
+@@ -104,7 +158,34 @@ public sealed class ChaseCamera
+         float desiredLength = offset.Length();
+         float safeLength = clearance.IsColliding() ? desiredLength * clearance.GetClosestCollisionSafeFraction() : desiredLength;
+         armLength = snap || safeLength < armLength ? safeLength : Mathf.Lerp(armLength, safeLength, smoothing);
+-        camera.GlobalPosition = pivot + offset.Normalized() * armLength;
+-        camera.LookAt(pose.Origin + Vector3.Up * 0.7f + forward * 6.5f, Vector3.Up);
++        Vector3 arm = offset.LengthSquared() > 0.0001f ? offset.Normalized() : Vector3.Back;
++        float along = clearance.IsColliding() ? Math.Min(LongitudinalShift(), 0) : LongitudinalShift();
++        float side = clearance.IsColliding() ? 0 : SideShift(ChaseSide);
++        camera.GlobalPosition = pivot + arm * (armLength + along) + right * side;
++        Vector3 look = pose.Origin + Vector3.Up * 0.7f + forward * 6.5f + right * (lateralG / LateralLimit * ChaseLook);
++        camera.LookAt(look, Vector3.Up.Rotated(forward, BankAngle()));
++    }
++
++    private void Mount(Transform3D anchor)
++    {
++        Vector3 local = new(SideShift(ChaseSide * MountedScale), 0, LongitudinalShift(MountedScale));
++        Basis roll = new(Vector3.Forward, BankAngle() * MountedScale);
++        camera.GlobalTransform = new Transform3D(anchor.Basis * roll, anchor.Origin + anchor.Basis * local);
++    }
++
++    private float LongitudinalShift(float scale = 1)
++    {
++        float reach = forwardG >= 0 ? AccelStretch : BrakePull;
++        return forwardG / LongitudinalLimit * reach * scale;
++    }
++
++    private float SideShift(float reach) => -lateralG / LateralLimit * reach;
++
++    private float BankAngle() => -lateralG / LateralLimit * ChaseRoll;
++
++    private static float BrakeZoom(DrivingView mode, float forward)
++    {
++        float reach = mode is DrivingView.Chase or DrivingView.Cockpit ? BrakeFovPull : BrakeFovPull * MountedScale;
++        return Math.Clamp(-forward / LongitudinalLimit, 0, 1) * reach;
+     }
+ }

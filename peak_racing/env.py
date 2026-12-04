@@ -1,3 +1,5 @@
+import base64
+from collections import deque
 import json
 import math
 from pathlib import Path
@@ -11,11 +13,11 @@ import numpy as np
 from gymnasium import spaces
 
 from .prepare import DEFAULT_PROJECT, godot_binary, read_simulation
-from .scenarios import CONTRACT, Sampler, dimension, draw_scenario
+from .scenarios import CONTRACT, IMAGE_SHAPE, VISION, Sampler, dimension, draw_scenario
 
 
 class WorldProcess:
-    def __init__(self, project=DEFAULT_PROJECT):
+    def __init__(self, project=DEFAULT_PROJECT, vision=False):
         read_simulation(project)
         game = Path(project).resolve() / "game"
         if not (game / "training/TrainingEntry.tscn").exists():
@@ -27,10 +29,11 @@ class WorldProcess:
                 listener.bind(("127.0.0.1", 0))
                 listener.listen(1)
                 listener.settimeout(0.25)
+                display = ["--disable-render-loop", "--rendering-method", "gl_compatibility", "--resolution", "160x90", "--position", "-16000,-16000"] if vision else ["--headless"]
                 self.process = subprocess.Popen([
-                    godot_binary(), "--headless", "--audio-driver", "Dummy", "--fixed-fps", "120",
+                    godot_binary(), *display, "--audio-driver", "Dummy", "--fixed-fps", "120",
                     "--path", str(game), "res://training/TrainingEntry.tscn", "--",
-                    str(listener.getsockname()[1])], stdout=self.log, stderr=subprocess.STDOUT)
+                    str(listener.getsockname()[1]), *(["vision"] if vision else [])], stdout=self.log, stderr=subprocess.STDOUT)
                 deadline = time.monotonic() + 60
                 while self.process.poll() is None and time.monotonic() < deadline:
                     try:
@@ -44,6 +47,9 @@ class WorldProcess:
             self.peer.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             self.stream = self.peer.makefile("rwb")
             ready = self.receive()
+            self.timed_trials = ready.get("timed_trials", False)
+            if vision and not ready.get("vision"):
+                raise ValueError("Prepare the vision-capable training world first")
             if (ready.get("physics_hz"), ready.get("repeat")) != (CONTRACT["physics_hz"], CONTRACT["action_repeat"]):
                 raise RuntimeError(f"Unexpected Godot training clock {ready}")
         except BaseException:
@@ -96,6 +102,12 @@ class RacingEnv(gym.Env):
         self.cfg, self.project, self.control, self.sampler = cfg, project, control, sampler
         self.observation_space = spaces.Box(-CONTRACT["clip"], CONTRACT["clip"],
                                             (dimension(control == "residual"),), dtype=np.float32)
+        self.vision = cfg.get("observation", "state") == "vision"
+        if self.vision:
+            if control == "residual":
+                raise ValueError("Residual policies require state observations")
+            self.observation_space = spaces.Box(0, 255, IMAGE_SHAPE, dtype=np.uint8)
+        self.history = {}
         self.keyboard = cfg["input_mode"] == "keyboard"
         self.action_space = spaces.MultiDiscrete([3, 3]) if self.keyboard else spaces.Box(-1., 1., (2,), dtype=np.float32)
         self.neutral_action = np.ones(2, np.int64) if self.keyboard else np.zeros(2, np.float32)
@@ -108,12 +120,28 @@ class RacingEnv(gym.Env):
     def set_pool(self, paths, weak):
         self.pool, self.weak = paths, weak
 
+    def set_pace_ready(self, ready, weak_corners=None):
+        if self.sampler is not None:
+            self.sampler.set_pace_ready(ready, weak_corners)
+
     def sampler_state(self):
         if self.sampler is None:
             raise RuntimeError("This environment has no scenario sampler")
         return self.sampler.state()
 
     def _observations(self, packet):
+        if self.vision:
+            self.frames = {}
+            for key, encoded in packet["images"].items():
+                i = int(key)
+                pixels = np.frombuffer(base64.b64decode(encoded, validate=True), np.uint8)
+                frame = pixels.reshape(VISION["height"], VISION["width"], 3).transpose(2, 0, 1)
+                history = self.history.setdefault(i, deque(maxlen=VISION["history"]))
+                history.append(frame)
+                while len(history) < history.maxlen:
+                    history.append(frame)
+                self.frames[i] = np.concatenate(history)
+            return self.frames[0]
         self.frames = {int(i): np.asarray(obs, dtype=np.float32) for i, obs in packet["observations"].items()}
         for i, obs in self.frames.items():
             residual = self.scenario["grid"][i]["control"] == "residual"
@@ -133,6 +161,7 @@ class RacingEnv(gym.Env):
             raise ValueError("Scenario uses another input device")
         if self.scenario["grid"][0]["control"] != self.control:
             raise ValueError("Observation/action mode differs from the scenario")
+        self.history.clear()
         self.frozen = {}
         if self.pool:
             from .models import FrozenActor
@@ -144,12 +173,16 @@ class RacingEnv(gym.Env):
                 path = str(rng.choice(self.weak if draw >= 0.8 and self.weak else self.pool))
                 if path not in self.sessions:
                     self.sessions[path] = FrozenActor(Path(path))
+                if self.sessions[path].vision != self.vision:
+                    raise ValueError("Opponent uses another observation type")
                 if self.sessions[path].input_mode != self.cfg["input_mode"]:
                     raise ValueError("Opponent uses another input device")
                 self.frozen[i] = self.sessions[path]
                 entry["control"] = self.frozen[i].control
         if self.world is None:
-            self.world = WorldProcess(self.project)
+            self.world = WorldProcess(self.project, self.vision)
+        if self.scenario["start"] == "rolling" and not self.world.timed_trials:
+            raise ValueError("Prepare the current training world for rolling time trials")
         packet = self.world.request("reset", scenario=self.scenario)
         self.done = False
         return self._observations(packet), packet["info"]

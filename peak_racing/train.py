@@ -22,10 +22,15 @@ from stable_baselines3.common.vec_env import DummyVecEnv, SubprocVecEnv
 
 from .demos import load_dataset
 from .env import RacingEnv
-from .evaluate import evaluate, selection_score, write_evaluation
+from .evaluate import (corner_probes, evaluate, pace_report, straight_checks, selection_score,
+                       time_trial_score, update_corner_practice, write_evaluation)
 from .prepare import REVISION, read_simulation
 from .models import copy_actor, export_actor, new_ppo
-from .scenarios import Sampler
+from .scenarios import COURSES, Sampler
+
+
+class BasicDrivingFailed(ValueError):
+    """The initial policy has not passed the closed-loop driving checks."""
 
 
 class TrainedPPO(PPO):
@@ -36,6 +41,12 @@ class TrainedPPO(PPO):
     best_score: list | None
     selected_at: int
     saved_rng: bytes
+    time_trial_at: int
+    best_time_trial_score: list
+    corner_history: dict
+    corner_probe_index: int
+    weak_corners: list
+    pace_ready: bool
     worker_states: list
     pool: list
     anchors: list
@@ -71,12 +82,15 @@ def check_bc_source(path, spec):
         raise ValueError(f"M2 requires a completed M0 run: {path}")
     bc = read_run(path)
     if (bc["method"] != "m0_bc" or bc["seed"] != spec["seed"]
+            or bc["cfg"].get("observation", "state") != spec["cfg"].get("observation", "state")
             or bc["cfg"]["input_mode"] != spec["cfg"]["input_mode"] or bc["dataset_id"] != spec["dataset_id"]):
         raise ValueError(f"M2 needs the same device, seed and demonstrations as M0: {path}")
 
 
 def initialize(path, cfg, project, method, seed, data, pilot=False, branch=None, parent=None,
                *, batch_id=None, bc_run=None, dataset_id=None):
+    if cfg.get("observation") == "vision" and method == "m3_residual_ppo":
+        raise ValueError("M3 requires state observations")
     spec = dict(cfg=cfg, project=str(Path(project).resolve()), method=method, seed=seed, data=str(Path(data).resolve()),
                 pilot=pilot, branch=branch, parent=str(parent.resolve()) if parent else None)
     if batch_id is not None:
@@ -103,9 +117,14 @@ def export_run(run, output, name="selected"):
     spec = read_run(run)
     model = cast(TrainedPPO, PPO.load(run / "checkpoints" / f"{name}.zip", device="cpu"))
     capability = {}
-    if name == "selected":
-        report = run / "evaluation" / f"validation_{model.selected_at:05d}.json"
-        capability = json.loads(report.read_text())["results"]
+    if name in ("selected", "time_trial"):
+        index = model.selected_at if name == "selected" else model.time_trial_at
+        report = run / "evaluation" / f"validation_{index:05d}.json"
+        validation = json.loads(report.read_text())
+        capability = dict(validation["results"])
+        for key in ("pace", "straight_checks"):
+            if key in validation:
+                capability[key] = validation[key]
     export_actor(model.policy, spec["method"], output, capability, batch_id=spec.get("batch_id"))
 
 
@@ -202,10 +221,58 @@ def rewind_metrics(run, key, limit):
 def assess(run, spec, model: TrainedPPO, update):
     cfg, project = spec["cfg"], spec["project"]
     control = "residual" if spec["method"] == "m3_residual_ppo" else "policy"
-    rows = evaluate(cfg, project, control, lambda x: model.predict(x, deterministic=True)[0],
-                    "validation", cfg["validation_episodes"])
-    write_evaluation(run / "evaluation" / f"validation_{update:05d}.json", rows)
+    predict = lambda x: model.predict(x, deterministic=True)[0]
+    rows = evaluate(cfg, project, control, predict, "validation", cfg["validation_episodes"])
+    straights = None
     score = selection_score(rows)
+    if control == "policy" and cfg.get("straight_validation", False):
+        straights = straight_checks(cfg, project, predict)
+        basic = all(case["passed"] for case in straights) and any(
+            row["success"] for row in rows if row["scenario"]["task"] == "lap")
+        score = (int(basic), *score)
+    pace = corner_practice = trial_score = None
+    if cfg.get("pace_gate"):
+        timed = "max_flying_ratio" in cfg["pace_gate"]
+        cache = run / "evaluation" / ("pace_teacher_timed.json" if timed else "pace_teacher.json")
+        if not cache.exists():
+            teacher = evaluate(dict(cfg, observation="state"), project, "expert", None, "validation",
+                               cfg["validation_episodes"], solo_only=True)
+            cache.parent.mkdir(exist_ok=True)
+            save_json(cache, teacher)
+        pace = pace_report(rows, json.loads(cache.read_text()), cfg["pace_gate"],
+                           expected_tracks=COURSES["validation"] if timed else None, straights=straights)
+        if timed:
+            trial_score = time_trial_score(pace)
+            if spec["method"] != "m0_bc":
+                reference = cache.with_name("corner_teacher.json")
+                if not reference.exists():
+                    save_json(reference, corner_probes(dict(cfg, observation="state"), project, "expert", None, range(3)))
+                slot = getattr(model, "corner_probe_index", 0) % 3
+                probes = corner_probes(cfg, project, control, predict, [slot])
+                model.corner_history = getattr(model, "corner_history", {})
+                model.weak_corners = update_corner_practice(model.corner_history, probes, json.loads(reference.read_text()))
+                model.corner_probe_index = slot + 1
+                corner_practice = dict(episodes=probes, comparisons=model.corner_history, weak_corners=model.weak_corners)
+        model.pace_ready = pace["ready"]
+        # While the car is behind the teacher, select for basic driving before traffic results.
+        if model.pace_ready:
+            score = (1, *score)
+        else:
+            groups = list(pace["tracks"].values())
+            clean = min((g["clean_paired_laps"] / max(1, g["cases"]) for g in groups), default=0.)
+            launch = min((min(g["launch_ratio"] or 0., 1.) for g in groups), default=0.)
+            slowest = max((g["lap_ratio"] or 1e6 for g in groups), default=1e6)
+            straight_count = sum(case["passed"] for case in straights or [])
+            qualified = any(r["success"] for r in rows if r["scenario"]["task"] == "lap") and (straights is None or straight_count == len(straights))
+            score = (0, int(qualified), clean, straight_count, -slowest, launch, *score)
+        print("配速验证 " + ("达标 " if model.pace_ready else "继续基础驾驶 ") + str(pace["tracks"]), flush=True)
+    write_evaluation(run / "evaluation" / f"validation_{update:05d}.json", rows, straights=straights,
+                     pace=pace, corner_practice=corner_practice)
+    if trial_score is not None and (not (run / "checkpoints/time_trial.zip").exists()
+                                    or trial_score > tuple(getattr(model, "best_time_trial_score", []))):
+        model.best_time_trial_score = list(trial_score)
+        model.time_trial_at = update
+        checkpoint(model, run, "time_trial")
     if model.best_score is not None and tuple(model.best_score) >= score:
         return False
     model.best_score = list(score)
@@ -224,9 +291,23 @@ def check_data(spec):
 
 def train_bc(run, spec, device, resume):
     cfg = spec["cfg"]
-    data = load_dataset(check_data(spec), cfg["input_mode"])
-    x, y = [torch.from_numpy(a) for a in data["train"]]
-    vx, vy = [torch.from_numpy(a) for a in data["holdout"]]
+    data = load_dataset(check_data(spec), cfg["input_mode"], cfg.get("observation", "state"))
+    if cfg.get("observation") != "vision":
+        data = {key: torch.utils.data.TensorDataset(*(torch.from_numpy(a) for a in pair))
+                for key, pair in data.items()}
+    sampler = None
+    launch_fraction = cfg.get("bc_launch_fraction", 0.)
+    if launch_fraction:
+        manifest = json.loads((Path(spec["data"]) / "manifest.json").read_text())
+        starts = np.concatenate([(np.arange(r["steps"]) < 90) & (r["scenario"].get("start", "stationary") == "stationary")
+                                 for r in manifest["episodes"] if r["partition"] == "train"])
+        if starts.any() and not starts.all():
+            # Give launches a fixed share of imitation updates, independent of episode length.
+            weights = np.where(starts, launch_fraction / starts.sum(), (1 - launch_fraction) / (~starts).sum())
+            sampler = torch.utils.data.WeightedRandomSampler(weights, len(starts), replacement=True)
+    training = torch.utils.data.DataLoader(data["train"], batch_size=cfg["bc_batch"],
+                                          shuffle=sampler is None, sampler=sampler)
+    holdout = torch.utils.data.DataLoader(data["holdout"], batch_size=cfg["bc_batch"])
     with RacingEnv(cfg, spec["project"]) as env:
         if resume:
             model = cast(TrainedPPO, PPO.load(run / "checkpoints/latest.zip", env=env, device=device))
@@ -242,20 +323,20 @@ def train_bc(run, spec, device, resume):
             model.policy.set_training_mode(True)
             start = time.monotonic()
             total_loss = 0.
-            for ids in torch.randperm(len(x)).split(cfg["bc_batch"]):
-                dist = model.policy.get_distribution(x[ids].to(device))
-                loss = -dist.log_prob(y[ids].to(device)).mean()
+            for bx, by in training:
+                dist = model.policy.get_distribution(bx.to(device))
+                loss = -dist.log_prob(by.to(device)).mean()
                 if not torch.isfinite(loss):
                     raise FloatingPointError("Non-finite BC likelihood")
                 model.policy.optimizer.zero_grad()
                 loss.backward()
                 model.policy.optimizer.step()
-                total_loss += float(loss.detach()) * len(ids)
+                total_loss += float(loss.detach()) * len(bx)
             model.epoch += 1
             model.policy.set_training_mode(False)
             with torch.no_grad():
                 squared = 0.
-                for bx, by in zip(vx.split(cfg["bc_batch"]), vy.split(cfg["bc_batch"]), strict=True):
+                for bx, by in holdout:
                     prediction = model.policy._predict(bx.to(device), deterministic=True)
                     if not env.keyboard:
                         prediction = prediction.clamp(-1, 1)
@@ -265,9 +346,9 @@ def train_bc(run, spec, device, resume):
             model.bad_epochs = 0 if improved else model.bad_epochs + 1
             checkpoint(model, run, "latest")
             elapsed = time.monotonic() - start
-            metrics(run, dict(epoch=model.epoch, frames=len(x), loss=total_loss / len(x),
-                              holdout_mse=squared / vy.numel(), seconds=elapsed))
-            show_progress(model.epoch, cfg["bc_epochs"], f"损失 {total_loss / len(x):.4f}  {elapsed:.1f}秒")
+            metrics(run, dict(epoch=model.epoch, frames=len(data["train"]), loss=total_loss / len(data["train"]),
+                              holdout_mse=squared / (2 * len(data["holdout"])), seconds=elapsed))
+            show_progress(model.epoch, cfg["bc_epochs"], f"损失 {total_loss / len(data['train']):.4f}  {elapsed:.1f}秒")
         end_progress()
         checkpoint(model, run, "final")
         save_json(run / "complete.json", dict(epochs=model.epoch, selected=model.selected_at))
@@ -341,7 +422,16 @@ def train_ppo(run, spec, device, resume):
             if method == "m2_bc_ppo":
                 bc = Path(spec["bc_run"]) if "bc_run" in spec else run.parent.parent / "m0_bc" / run.name
                 check_bc_source(bc, spec)
-                copy_actor(PPO.load(bc / "checkpoints/selected.zip", device=device).policy, model.policy)
+                pretrained = PPO.load(bc / "checkpoints/selected.zip", device=device)
+                copy_actor(pretrained.policy, model.policy)
+                probe = np.stack([env.observation_space.sample() for _ in range(2)])
+                np.testing.assert_allclose(pretrained.predict(probe, deterministic=True)[0],
+                                           model.predict(probe, deterministic=True)[0], atol=1e-5)
+        if spec.get("baseline_source") and not resume:
+            source = Path(spec["baseline_source"]) / "checkpoints/final.zip"
+            model = cast(TrainedPPO, PPO.load(source, env=env, device=device))
+            model.num_timesteps = 0
+            model._last_obs = None
         if not resume:
             model.best_score = None
             model.pool, model.anchors = [], []
@@ -355,6 +445,17 @@ def train_ppo(run, spec, device, resume):
                 model.pool = model.anchors.copy()
                 restore_rng(model)
             model.worker_states = env.env_method("sampler_state")
+            if (method == "m2_bc_ppo" or spec.get("baseline_source")) and parent is None:
+                assess(run, spec, model, 0)
+                if method == "m2_bc_ppo" and cfg.get("straight_validation", False):
+                    report = run / "evaluation" / "validation_00000.json"
+                    initial = json.loads(report.read_text())
+                    can_lap = any(row["success"] for row in initial["episodes"] if row["scenario"]["task"] == "lap")
+                    if not can_lap or not all(case["passed"] for case in initial["straight_checks"]):
+                        raise BasicDrivingFailed(f"示范模型尚未通过起步、直道和单车完圈验证，请查看 {report}")
+                if cfg.get("pace_gate"):
+                    env.env_method("set_pace_ready", model.pace_ready, getattr(model, "weak_corners", None))
+                    model.worker_states = env.env_method("sampler_state")
             checkpoint(model, run, "latest")
         batch = cfg["rollout"]
         update = model.num_timesteps // batch
@@ -401,11 +502,13 @@ def train_ppo(run, spec, device, resume):
                 model.worker_states = env.env_method("sampler_state")
                 if validate:
                     show_progress(current, goal, "验证")
-                improved = assess(run, spec, model, current) if validate else False
+                    assess(run, spec, model, current)
+                if validate and cfg.get("pace_gate"):
+                    env.env_method("set_pace_ready", model.pace_ready, getattr(model, "weak_corners", None))
+                    model.worker_states = env.env_method("sampler_state")
                 if save:
                     checkpoint(model, run, f"update_{current}")
-                if save or improved:
-                    checkpoint(model, run, "latest")
+                checkpoint(model, run, "latest")
         show_progress(goal, goal, "完成")
         end_progress()
         checkpoint(model, run, "final")

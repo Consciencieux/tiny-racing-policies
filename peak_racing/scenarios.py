@@ -1,7 +1,7 @@
 import json
 from pathlib import Path
 import tomllib
-from typing import TypedDict
+from typing import NotRequired, TypedDict
 
 import numpy as np
 
@@ -9,9 +9,11 @@ from .prepare import ROOT, SIM
 
 METHODS = ("m0_bc", "m1_ppo", "m2_bc_ppo", "m3_residual_ppo")
 CONTRACT = json.loads((SIM / "observation.json").read_text())
+VISION = json.loads((SIM / "vision.json").read_text())
+IMAGE_SHAPE = (VISION["history"] * 3, VISION["height"], VISION["width"])
 COURSES = json.loads((SIM / "courses.json").read_text())
 TASKS = {
-    "solo": ("lap",), "recovery": ("recovery",),
+    "solo": ("lap",), "flying": ("flying_lap",), "corner": ("slow_corner",), "recovery": ("recovery",),
     "duel": ("pass_straight", "pass_bend", "follow", "side_by_side"),
     "four": ("traffic",), "eight": ("race8",), "start_obstacle": ("start", "obstacle"),
 }
@@ -24,6 +26,18 @@ def config(path=None):
     cfg.setdefault("input_mode", "gamepad")
     if cfg["input_mode"] not in ("keyboard", "gamepad"):
         raise ValueError("Expected keyboard or gamepad input")
+    if not 0 <= cfg.get("bc_launch_fraction", 0) < 1:
+        raise ValueError("bc_launch_fraction must be in [0,1)")
+    gate = cfg.get("pace_gate")
+    if cfg["mix"].get("speed", {}).get("flying") and not (gate and gate.get("max_flying_ratio", 0) >= 1):
+        raise ValueError("Flying laps need a pace gate with max_flying_ratio >= 1")
+    if gate and "max_flying_ratio" in gate:
+        for stage in ("basic", "speed", "demos"):
+            if cfg["mix"][stage].keys() - {"solo", "flying", "corner", "recovery"}:
+                raise ValueError(f"{stage} must contain only solo driving before the pace gate")
+    if gate and not (0 < gate["min_launch_ratio"] <= 1 and gate["max_lap_ratio"] >= 1
+                     and 0 < gate["min_clean_lap_fraction"] <= 1):
+        raise ValueError("Invalid pace gate thresholds")
     batch = cfg["ppo"]["batch_size"]
     if cfg["envs"] <= 0 or cfg["rollout"] % cfg["envs"] or cfg["rollout"] % batch:
         raise ValueError("rollout must be divisible by envs and batch_size")
@@ -67,6 +81,7 @@ class Scenario(TypedDict):
     seconds: float
     start: str
     surface: str
+    corner_slot: NotRequired[int]
     pass_opportunity: bool
 
 
@@ -74,7 +89,7 @@ def draw_scenario(cfg, group, seed, split, control, *, paired_slot=0, track=None
     rng = np.random.default_rng(seed)
     track = track or str(rng.choice(list(COURSES[split])))
     task = task or str(rng.choice(TASKS[group]))
-    count = {"traffic": 4, "start": 4, "race8": 8, "lap": 1, "recovery": 1}.get(task, 2)
+    count = {"traffic": 4, "start": 4, "race8": 8, "lap": 1, "flying_lap": 1, "slow_corner": 1, "recovery": 1}.get(task, 2)
     if task in ("pass_straight", "pass_bend", "follow", "obstacle"):
         positions = [(-19, 0), (-4, float(rng.choice([-1, 1])))]
     else:
@@ -108,6 +123,10 @@ def draw_scenario(cfg, group, seed, split, control, *, paired_slot=0, track=None
         "start": "stationary", "surface": "dry",
         "pass_opportunity": bool(task in ("pass_straight", "pass_bend", "obstacle")),
     }
+    if task in ("flying_lap", "slow_corner"):
+        scenario["start"] = "rolling"
+    if task == "slow_corner":
+        scenario.update(corner_slot=int(rng.integers(3)), distance=100., seconds=30.)
     return scenario
 
 
@@ -120,12 +139,23 @@ class Sampler:
         self.stage = 0
         self.counts = {}
         self.group = None
+        self.weak_corners = []
+        self.pace_ready = not bool(cfg.get("pace_gate"))
 
     def sample(self, control):
-        mix = self.cfg["mix"][self.stages[self.stage]]
+        stage = self.stages[self.stage]
+        if stage in ("traffic", "branch") and not self.pace_ready:
+            stage = "speed"
+        mix = self.cfg["mix"][stage]
         total = sum(self.counts.values()) + 1
         self.group = max(mix, key=lambda g: total * mix[g] - self.counts.get(g, 0))
-        return draw_scenario(self.cfg, self.group, int(self.rng.integers(2**31)), "train", control)
+        seed = int(self.rng.integers(2**31))
+        if self.group == "corner" and self.weak_corners and self.rng.random() < 0.5:
+            track, slot = self.weak_corners[int(self.rng.integers(len(self.weak_corners)))]
+            scene = draw_scenario(self.cfg, self.group, seed, "train", control, track=track)
+            scene["corner_slot"] = slot
+            return scene
+        return draw_scenario(self.cfg, self.group, seed, "train", control)
 
     def advance(self):
         self.counts[self.group] = self.counts.get(self.group, 0) + 1
@@ -136,11 +166,22 @@ class Sampler:
             return True
         return False
 
+    def set_pace_ready(self, ready, weak_corners=None):
+        if weak_corners is not None:
+            self.weak_corners = weak_corners
+        if self.pace_ready != ready:
+            self.counts = {}
+            if self.group is not None:
+                self.counts[self.group] = 0
+        self.pace_ready = ready
+
     def state(self):
-        return dict(steps=self.steps, stage=self.stage, counts=self.counts, rng=self.rng.bit_generator.state)
+        return dict(steps=self.steps, stage=self.stage, counts=self.counts, pace_ready=self.pace_ready, weak_corners=self.weak_corners, rng=self.rng.bit_generator.state)
 
     def restore(self, state):
         self.steps, self.stage, self.counts = state["steps"], state["stage"], state["counts"]
+        self.pace_ready = state.get("pace_ready", self.pace_ready)
+        self.weak_corners = state.get("weak_corners", [])
         self.rng.bit_generator.state = state["rng"]
 
 
@@ -148,10 +189,20 @@ def evaluation_cases(cfg, split, episodes, control):
     if split not in ("validation", "test") or episodes < 1:
         raise ValueError("Use a positive validation or test episode count")
     tracks = list(COURSES[split])
+    groups = VALIDATION_GROUPS
+    if cfg["mix"]["speed"].get("flying"):
+        groups = ("solo", "flying", "corner", "solo", "flying", "duel", "four", "recovery")
     for i in range(episodes):
-        group = VALIDATION_GROUPS[i % len(VALIDATION_GROUPS)]
-        j = i // len(VALIDATION_GROUPS)
+        group = groups[i % len(groups)]
+        j = i // len(groups)
         task = TASKS[group][(j // len(tracks)) % len(TASKS[group])]
-        yield draw_scenario(cfg, group, cfg[f"{split}_seed"] + i, split, control,
+        scene = draw_scenario(cfg, group, cfg[f"{split}_seed"] + i, split, control,
                             track=tracks[j % len(tracks)], task=task, paired_slot=j % 2)
+        if cfg["mix"]["speed"].get("flying") and scene["task"] in ("lap", "flying_lap"):
+            # Paired seeds vary the starting lane, while every attempt uses the course's official timing line.
+            grid_rng = np.random.default_rng(scene["seed"])
+            scene["grid"][0]["lane"] = float(grid_rng.uniform(-1.5, 1.5))
+            if scene["start"] == "stationary":
+                scene["grid"][0]["along"] = float(grid_rng.uniform(-6., -3.))
+        yield dict(scene, fixed_opponents=True)
 

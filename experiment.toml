@@ -5,20 +5,29 @@ rollout = 4096
 updates = [245, 733, 1465]
 pilot_updates = [20, 61, 122]
 branch_updates = 977
+straight_validation = true
 validation_interval = 61
 save_interval = 122
 validation_episodes = 48
 validation_seed = 81000
 test_seed = 92000
 demo_steps = 200000
+pilot_demo_steps = 20000
 demo_seed = 66036
 bc_epochs = 30
 bc_patience = 5
+bc_launch_fraction = 0.20
 bc_batch = 256
 bc_lr = 0.0003
 lr_start = 0.0003
 lr_end = 0.0001
 branch_lr_end = 0.00005
+
+[pace_gate]
+min_launch_ratio = 0.85
+max_lap_ratio = 1.10
+max_flying_ratio = 1.10
+min_clean_lap_fraction = 0.80
 
 [ppo]
 batch_size = 256
@@ -36,14 +45,16 @@ solo = 0.9
 recovery = 0.1
 
 [mix.speed]
-solo = 0.85
-recovery = 0.15
+solo = 0.30
+flying = 0.35
+corner = 0.25
+recovery = 0.10
 
 [mix.traffic]
-solo = 0.3
-duel = 0.4
-four = 0.2
-start_obstacle = 0.1
+solo = 0.15
+flying = 0.15
+corner = 0.10
+duel = 0.60
 
 [mix.branch]
 solo = 0.25
@@ -52,11 +63,10 @@ four = 0.25
 eight = 0.15
 
 [mix.demos]
-solo = 0.5
-duel = 0.2
-four = 0.15
-start_obstacle = 0.05
-recovery = 0.1
+solo = 0.45
+flying = 0.25
+corner = 0.20
+recovery = 0.10
 
 # Target speed, following margin, lateral response rate.
 [styles]

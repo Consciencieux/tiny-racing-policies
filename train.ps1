@@ -1,7 +1,9 @@
 ﻿# 启动或继续一个 Peak Racing 车手训练批次。
 param(
     [ValidateSet('m0_bc', 'm1_ppo', 'm2_bc_ppo', 'm3_residual_ppo')]
-    [string]$Method = 'm1_ppo',
+    [string]$Method = 'm2_bc_ppo',
+    [ValidateSet('state', 'vision')]
+    [string]$Observation = 'state',
     [ValidateRange(0, 2147483647)]
     [int]$Seed,
     [ValidateSet('gamepad', 'keyboard', 'both')]
@@ -10,6 +12,7 @@ param(
     [string]$Device = 'auto',
     [string]$ResumeBatch,
     [string]$BcBatch,
+    [string]$BaselineBatch,
     [string]$Config,
     [switch]$Pilot,
     [switch]$Check,
@@ -19,6 +22,10 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath $PSScriptRoot
 
+if ($ChooseInputMode -and -not $ResumeBatch -and -not $PSBoundParameters.ContainsKey('Observation')) {
+    do { $choice = Read-Host '[1] 256 维观测  [2] 纯视觉（回车选 1）' } until ($choice -in @('', '1', '2'))
+    if ($choice -eq '2') { $Observation = 'vision' }
+}
 if ($ChooseInputMode -and -not $InputMode) {
     Write-Host '[1] 键盘车手'
     Write-Host '[2] 手柄车手'
@@ -34,7 +41,7 @@ if ($ChooseInputMode -and -not $InputMode) {
 }
 
 if ($ResumeBatch -and ($PSBoundParameters.ContainsKey('Method') -or $PSBoundParameters.ContainsKey('Seed') -or
-        $Pilot -or $BcBatch -or $Config -or $Check)) {
+        $Pilot -or $BcBatch -or $BaselineBatch -or $PSBoundParameters.ContainsKey('Observation') -or $Config -or $Check)) {
     throw '继续训练使用批次中保存的设置。可指定车手和计算设备。'
 }
 if ($ResumeBatch) {
@@ -58,7 +65,7 @@ Write-Host '安装 Python 依赖'
 & uv sync --locked
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-$World = Join-Path $PSScriptRoot '.racing\player-world'
+$World = Join-Path $PSScriptRoot '.racing\player-world-v3'
 if (-not $ResumeBatch -and -not (Test-Path -LiteralPath (Join-Path $World 'simulation.json'))) {
     $PeakCandidates = @(
         (Join-Path $PSScriptRoot '..\Peak-Racing'),
@@ -76,7 +83,7 @@ if (-not $ResumeBatch -and -not (Test-Path -LiteralPath (Join-Path $World 'simul
 if ($Check) {
     $modes = if ($InputMode -eq 'both') { 'keyboard', 'gamepad' } else { $InputMode }
     foreach ($mode in $modes) {
-        $CheckArgs = @('run', 'python', '-u', '-m', 'peak_racing', 'check', '--device', $Device)
+        $CheckArgs = @('run', 'python', '-u', '-m', 'peak_racing', 'check', '--device', $Device, '--observation', $Observation)
         if ($mode) { $CheckArgs += @('--input-mode', $mode) }
         if ($Config) { $CheckArgs += @('--config', $Config) }
         & uv @CheckArgs
@@ -90,7 +97,8 @@ if ($InputMode) { $TrainArgs += @('--input-mode', $InputMode) }
 if ($ResumeBatch) {
     $TrainArgs += @('--resume', $ResumeBatch)
 } else {
-    $TrainArgs += @('--method', $Method)
+    $TrainArgs += @('--method', $Method, '--observation', $Observation)
+    if ($BaselineBatch) { $TrainArgs += @('--baseline-batch', $BaselineBatch) }
     if ($PSBoundParameters.ContainsKey('Seed')) { $TrainArgs += @('--seed', "$Seed") }
     if ($Pilot) { $TrainArgs += '--pilot' }
     if ($BcBatch) { $TrainArgs += @('--bc-batch', $BcBatch) }
