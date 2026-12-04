@@ -2,6 +2,7 @@
 # Linux 和 macOS 的训练入口。有 uv 时用锁文件环境，否则用已安装依赖的 Python。
 cd "$(dirname "$0")" || exit 1
 export PYTHONUTF8=1
+export PYTHONUNBUFFERED=1
 
 if command -v uv >/dev/null 2>&1; then
     if [ $# -eq 0 ]; then

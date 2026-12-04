@@ -27,20 +27,32 @@ def read_simulation(project):
 def godot_binary():
     configured = os.getenv("GODOT_BIN")
     if configured:
-        return configured
+        return _training_godot(configured)
     found = shutil.which("godot") or shutil.which("godot4")
     if found:
-        return found
+        return _training_godot(found)
     candidates = [
         Path("/Applications/Godot_mono.app/Contents/MacOS/Godot"),
         Path("/Applications/Godot.app/Contents/MacOS/Godot"),
+        Path(r"D:\Program Files\Godot_v4.7.2-stable_mono_win64\Godot_v4.7.2-stable_mono_win64.exe"),
+        Path(r"C:\Program Files\Godot_v4.7.2-stable_mono_win64\Godot_v4.7.2-stable_mono_win64.exe"),
         Path(r"D:\Program Files\Godot_v4.7.2-stable_mono_win64\Godot_v4.7.2-stable_mono_win64_console.exe"),
         Path(r"C:\Program Files\Godot_v4.7.2-stable_mono_win64\Godot_v4.7.2-stable_mono_win64_console.exe"),
     ]
     for path in candidates:
         if path.exists():
-            return str(path)
+            return _training_godot(path)
     return "godot"
+
+
+def _training_godot(path):
+    """Use the windowed executable so a training subprocess does not take the console."""
+    candidate = Path(path)
+    if candidate.name.endswith("_console.exe"):
+        windowed = candidate.with_name(candidate.name.replace("_console.exe", ".exe"))
+        if windowed.exists():
+            return str(windowed)
+    return str(candidate)
 
 
 def find_peak_racing():
@@ -66,6 +78,7 @@ def prepare(source, output):
                             capture_output=True)
     if exists.returncode:
         raise ValueError(f"Peak Racing {RELEASE} is missing from {source}. Fetch the tag or clone with --branch {RELEASE}.")
+    print(f"从 Peak Racing 构建训练工程：{source}", flush=True)
     output.mkdir(parents=True, exist_ok=False)
     try:
         _build(source, output)
@@ -95,7 +108,7 @@ def _build(source, output):
     finally:
         os.remove(normalized)
     shutil.copytree(SIM, output / "game/training", ignore=shutil.ignore_patterns("*.patch"))
-    subprocess.run(["dotnet", "build", "game/Racing.Game.csproj", "--disable-build-servers"], cwd=output, check=True)
+    subprocess.run(["dotnet", "build", "game/Racing.Game.csproj", "--disable-build-servers", "--verbosity", "quiet", "--nologo"], cwd=output, check=True)
     subprocess.run([godot_binary(), "--headless", "--path", str(output / "game"),
                     "--editor", "--import"], cwd=output, check=True)
     (output / "simulation.json").write_text(json.dumps(dict(

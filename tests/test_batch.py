@@ -8,6 +8,11 @@ from peak_racing.batch import create_batch, run_batch
 from peak_racing.scenarios import config
 
 
+def stub_package(path, content):
+    for name in ("model.json", "observation.json", "policy.onnx"):
+        (path / name).write_bytes(content)
+
+
 class BatchContracts(unittest.TestCase):
     def test_four_driver_plan_shares_sampling_budget(self):
         cfg = config(observation="both")
@@ -38,7 +43,7 @@ class BatchContracts(unittest.TestCase):
                 if key == "vision/keyboard":
                     raise train.BasicDrivingFailed("failed driving check")
             with (patch("peak_racing.batch.ProcessPoolExecutor",
-                        side_effect=lambda max_workers, mp_context: ThreadPoolExecutor(max_workers)) as pool,
+                        side_effect=lambda max_workers, **kw: ThreadPoolExecutor(max_workers)) as pool,
                   patch("peak_racing.batch._run_parallel_driver", side_effect=worker)):
                 with self.assertRaisesRegex(train.BasicDrivingFailed, "failed driving check"):
                     run_batch(batch, "cpu")
@@ -69,7 +74,8 @@ class BatchContracts(unittest.TestCase):
         self.assertNotIn("m3_residual_ppo", methods_for("both"))
 
     def test_default_comparison_uses_original_sampler_width(self):
-        from peak_racing.__main__ import launch_batch, parser
+        from peak_racing.launch import launch_batch
+        from peak_racing.__main__ import parser
         with tempfile.TemporaryDirectory() as work:
             root = Path(work)
             from peak_racing.prepare import REVISION
@@ -89,7 +95,8 @@ class BatchContracts(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "sampling width"):
                     launch_batch(args, dict(config(), envs=8), root)
 
-    def test_both_devices_share_one_config_and_each_exports_once(self):
+    @patch("peak_racing.models.FrozenActor")
+    def test_both_devices_share_one_config_and_each_exports_once(self, actor):
         with tempfile.TemporaryDirectory() as work, patch("peak_racing.train.read_simulation", return_value={}):
             root = Path(work)
             cfg = config()
@@ -115,7 +122,7 @@ class BatchContracts(unittest.TestCase):
 
             def export(run, destination):
                 destination.mkdir(parents=True)
-                (destination / "policy.onnx").write_bytes(run.name.encode())
+                stub_package(destination, run.name.encode())
 
             with (patch("peak_racing.batch.ROOT", root), patch("peak_racing.batch.execute", side_effect=train),
                   patch("peak_racing.batch.export_run", side_effect=export)):
@@ -127,7 +134,8 @@ class BatchContracts(unittest.TestCase):
                 self.assertEqual((package / "policy.onnx").read_bytes(), mode.encode())
                 self.assertFalse((batch / mode / "model").exists())
 
-    def test_resume_reuses_both_old_layouts_and_exports_into_batch_folder(self):
+    @patch("peak_racing.models.FrozenActor")
+    def test_resume_reuses_both_old_layouts_and_exports_into_batch_folder(self, actor):
         with tempfile.TemporaryDirectory() as work, patch("peak_racing.train.read_simulation", return_value={}):
             root = Path(work)
             with patch("peak_racing.batch.ROOT", root):
@@ -139,19 +147,26 @@ class BatchContracts(unittest.TestCase):
                     (run / "complete.json").write_text("{}")
                 old = root / "models" / "state" / batch.name / "keyboard"
                 old.mkdir(parents=True)
-                (old / "policy.onnx").write_bytes(b"old")
+                stub_package(old, b"old")
                 flat = root / "models" / f"{batch.name}_vision_gamepad"
                 flat.mkdir()
-                (flat / "policy.onnx").write_bytes(b"flat")
+                stub_package(flat, b"flat")
+                broken = root / "models" / batch.name / f"{batch.name}_vision_keyboard"
+                broken.mkdir(parents=True)
+                (broken / "policy.onnx").write_bytes(b"incomplete")
                 def export(run, destination):
-                    self.assertEqual(destination, root / "models" / batch.name / f"{batch.name}_{run.parent.name}_{run.name}")
+                    self.assertEqual(destination.name, f"{batch.name}_{run.parent.name}_{run.name}")
                     destination.mkdir(parents=True)
+                    stub_package(destination, b"new")
                 with (patch("peak_racing.batch.execute") as train,
                       patch("peak_racing.batch.export_run", side_effect=export) as writer):
                     run_batch(batch, "cpu")
                     run_batch(batch, "cpu")
                     self.assertEqual(writer.call_count, 2)
                     train.assert_not_called()
+                self.assertEqual((broken / "policy.onnx").read_bytes(), b"new")
+                backup, = broken.parent.glob(broken.name + ".incomplete-*")
+                self.assertEqual((backup / "policy.onnx").read_bytes(), b"incomplete")
                 self.assertEqual((old / "policy.onnx").read_bytes(), b"old")
                 self.assertEqual((flat / "policy.onnx").read_bytes(), b"flat")
 

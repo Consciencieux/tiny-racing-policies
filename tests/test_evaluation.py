@@ -10,7 +10,8 @@ from unittest.mock import patch
 import numpy as np
 
 from peak_racing import evaluate as evaluation
-from peak_racing import train
+from peak_racing import validation as train
+from peak_racing import checkpoints
 from peak_racing.scenarios import Sampler, config, evaluation_cases
 
 
@@ -46,7 +47,12 @@ class EfficiencyTests(unittest.TestCase):
             sizes.append(len(obs))
             return obs
         with patch.object(evaluation, "RacingEnv", side_effect=create):
-            rows = evaluation.run_cases(dict(validation_workers=2, validation_block_size=1), ".", "policy", predict, cases)
+            progress = []
+            rows = evaluation.run_cases(dict(validation_workers=2, validation_block_size=1), ".", "policy", predict, cases,
+                                        on_progress=lambda done, total: progress.append((done, total)))
+            self.assertEqual(progress[0], (0, len(cases)))
+            self.assertEqual(progress[-1], (len(cases), len(cases)))
+            self.assertEqual(progress, sorted(set(progress)))
             self.assertEqual([r["scenario"] for r in rows], cases)
             self.assertEqual([r["decisions"] for r in rows], [1, 2, 3, 1, 2])
             self.assertIn(2, sizes)
@@ -89,10 +95,10 @@ class EfficiencyTests(unittest.TestCase):
     def test_csv_upgrade_on_resume(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            train.metrics(root, dict(update=1, seconds=4))
-            train.metrics(root, dict(update=2, seconds=3, rollout_seconds=2))
-            train.rewind_metrics(root, "update", 1)
-            train.metrics(root, dict(update=2, seconds=5, rollout_seconds=3))
+            checkpoints.metrics(root, dict(update=1, seconds=4))
+            checkpoints.metrics(root, dict(update=2, seconds=3, rollout_seconds=2))
+            checkpoints.rewind_metrics(root, "update", 1)
+            checkpoints.metrics(root, dict(update=2, seconds=5, rollout_seconds=3))
             with (root/"metrics.csv").open(newline="") as f:
                 rows = list(csv.DictReader(f))
             self.assertEqual(rows[0]["rollout_seconds"], "")
@@ -109,7 +115,7 @@ class EfficiencyTests(unittest.TestCase):
                         contacts=0, offtrack_seconds=0., rank=1, legal_metres=100., major_contacts=0,
                         clean_pass=False, decisions=2)
         seen = []
-        def replay(cfg, project, control, predict, scenes, *, usage):
+        def replay(cfg, project, control, predict, scenes, *, usage, on_progress):
             from filelock import FileLock, Timeout
             probe = FileLock(cfg["validation_lock"], timeout=0)
             if any(s["seed"] not in fixed for s in scenes):
@@ -120,6 +126,8 @@ class EfficiencyTests(unittest.TestCase):
                 with probe:
                     pass
             usage["workers"] = 1
+            on_progress(0, len(scenes))
+            on_progress(len(scenes), len(scenes))
             seen.extend(s["seed"] for s in scenes)
             return [row(s, s["seed"] in fixed) for s in scenes]
         model = cast(train.TrainedPPO, SimpleNamespace(device="cpu", best_score=[999], pace_ready=False, bad_epochs=0, basic_ready=True,
@@ -128,12 +136,15 @@ class EfficiencyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root, patch.object(train, "validation_identity", return_value="same"), \
                 patch.object(train, "evaluate", return_value=[row(s, True) for s in cases]), \
                 patch.object(train, "straight_checks", return_value=checks), \
-                patch.object(train, "run_cases", side_effect=replay), patch.object(train, "checkpoint") as save:
+                patch.object(train, "run_cases", side_effect=replay), patch.object(train.console, "progress") as progress, \
+                patch.object(train, "checkpoint") as save:
             folder = Path(root)
             cfg["validation_lock"] = str(folder / ".validation.lock")
             train.assess(folder, spec, model, 1, kind="quick")
             quick = json.loads((folder / "evaluation/quick_00001.json").read_text())
             full = json.loads((folder / "evaluation/validation_00001.json").read_text())
+            progress.assert_any_call(4, 48, "第 1 轮，完整验证")
+            progress.assert_any_call(48, 48, "第 1 轮，完整验证")
             self.assertTrue(quick["pace"]["ready"])
             self.assertFalse(full["pace"]["ready"])
             self.assertFalse(model.pace_ready)

@@ -7,7 +7,6 @@ import numpy as np
 
 from .prepare import ROOT, SIM
 
-METHODS = ("m0_bc", "m1_ppo", "m2_bc_ppo", "m3_residual_ppo")
 CONTRACT = json.loads((SIM / "observation.json").read_text())
 VISION = json.loads((SIM / "vision.json").read_text())
 IMAGE_SHAPE = (VISION["history"] * 3, VISION["height"], VISION["width"])
@@ -20,7 +19,7 @@ TASKS = {
 VALIDATION_GROUPS = ("solo", "duel", "four", "recovery")
 
 
-def config(path=None, *, observation=None):
+def config(path=None, *, observation=None, all_widths=False):
     with Path(path or ROOT / "experiment.toml").open("rb") as file:
         cfg = tomllib.load(file)
     if observation is not None:
@@ -31,7 +30,11 @@ def config(path=None, *, observation=None):
     if set(widths) != {"state", "vision"} or any(type(n) is not int or n < 1 or cfg["rollout"] % n for n in widths.values()):
         raise ValueError("envs must specify positive state and vision widths that divide rollout")
     kind = cfg.get("observation", "state")
-    cfg["envs"] = widths if kind == "both" else widths[kind]
+    if kind not in ("state", "vision", "both"):
+        raise ValueError(f"Unknown observation: {kind}")
+    if all_widths:
+        cfg["observation"] = kind
+    cfg["envs"] = widths if all_widths or kind == "both" else widths[kind]
     cfg.setdefault("input_mode", "gamepad")
     if cfg["input_mode"] not in ("keyboard", "gamepad"):
         raise ValueError("Expected keyboard or gamepad input")

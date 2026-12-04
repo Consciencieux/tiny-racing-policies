@@ -2,6 +2,7 @@ import base64
 from collections import deque
 import json
 import math
+import os
 from pathlib import Path
 import socket
 import subprocess
@@ -30,10 +31,13 @@ class WorldProcess:
                 listener.listen(1)
                 listener.settimeout(0.25)
                 display = ["--disable-render-loop", "--rendering-method", "gl_compatibility", "--resolution", "160x90", "--position", "-16000,-16000"] if vision else ["--headless"]
+                flags = {}
+                if os.name == "nt":
+                    flags["creationflags"] = subprocess.CREATE_NO_WINDOW
                 self.process = subprocess.Popen([
                     godot_binary(), *display, "--audio-driver", "Dummy", "--fixed-fps", "120",
                     "--path", str(game), "res://training/TrainingEntry.tscn", "--",
-                    str(listener.getsockname()[1]), *(["vision"] if vision else [])], stdout=self.log, stderr=subprocess.STDOUT)
+                    str(listener.getsockname()[1]), *(["vision"] if vision else [])], stdout=self.log, stderr=subprocess.STDOUT, **flags)
                 deadline = time.monotonic() + 60
                 while self.process.poll() is None and time.monotonic() < deadline:
                     try:

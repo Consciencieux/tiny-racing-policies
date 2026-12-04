@@ -3,10 +3,14 @@
 The panel runs in Python rather than in a shell so Windows and POSIX read the
 same arrow keys and only list accelerators the machine actually has.
 """
+import os
 import sys
-import unicodedata
-from pathlib import Path
-from types import SimpleNamespace
+from contextlib import contextmanager, nullcontext
+
+from rich.live import Live
+from rich.text import Text
+
+from . import METHODS
 
 LABELS = {"observation": "观测", "input_mode": "车手", "method": "方法", "device": "设备", "jobs": "同时训练"}
 TEXTS = {
@@ -47,7 +51,6 @@ HINTS = {
         "cpu": "只用处理器训练，速度最慢",
     },
 }
-METHOD_VALUES = ("m0_bc", "m1_ppo", "m2_bc_ppo", "m3_residual_ppo")
 
 
 def accelerators():
@@ -68,7 +71,7 @@ def accelerators():
 
 
 def methods_for(observation):
-    return [m for m in METHOD_VALUES if m != "m3_residual_ppo" or observation == "state"]
+    return [m for m in METHODS if m != "m3_residual_ppo" or observation == "state"]
 
 
 def rows_for(selected, devices):
@@ -98,65 +101,66 @@ def keep_valid(selected):
         selected["method"] = "m2_bc_ppo"
 
 
-def display_width(text):
-    return sum(2 if unicodedata.east_asian_width(char) in "WF" else 1 for char in text)
-
-
-def pad(text, width):
-    return text + " " * max(0, width - display_width(text))
-
-
 def draw(selected, devices, current):
     rows = rows_for(selected, devices)
-    label_width = max(display_width(LABELS[key]) for key, _ in rows)
-    lines = ["", "  Peak Racing · 车手训练", ""]
-    for index, (key, values) in enumerate(rows):
-        chosen = values.index(selected[key])
-        left = "<" if chosen > 0 else " "
-        right = ">" if chosen < len(values) - 1 else " "
-        line = f"  {' ' if index != current else '>'} {pad(LABELS[key], label_width)}  {left} {choice_text(key, values[chosen])} {right}"
-        if index == current:
-            line = "\x1b[36m" + line + "\x1b[0m"
+    lines = ["", "  Peak Racing：车手训练", ""]
+    for index, (key, _) in enumerate(rows):
+        line = f"  {'>' if index == current else ' '} {LABELS[key]}    {choice_text(key, selected[key])}"
         lines.append(line)
     key, _ = rows[current]
-    lines += ["", f"  \x1b[90m{HINTS[key][selected[key]]}\x1b[0m", "",
-              "  \x1b[90m↑ ↓ 换行   ← → 切换   Enter 开始   Esc 退出\x1b[0m"]
-    sys.stdout.write("\x1b[2J\x1b[H" + "\n".join(lines) + "\n")
-    sys.stdout.flush()
+    lines += ["", f"  {HINTS[key][selected[key]]}", "",
+              "  ↑ ↓ 换行   ← → 切换   Enter 开始   Esc 退出"]
+    return Text("\n".join(lines), no_wrap=True, overflow="ellipsis")
 
 
-if sys.platform == "win32":
-    class WindowsKeys:
-        def read(self):
-            import msvcrt
 
+@contextmanager
+def key_reader():
+    """Both prompts consume one complete key from the same input source."""
+    if sys.platform == "win32":
+        import msvcrt
+
+        def read():
             char = msvcrt.getwch()
             if char in ("\x00", "\xe0"):
                 return {"H": "up", "P": "down", "K": "left", "M": "right"}.get(msvcrt.getwch())
-            return {"\r": "enter", "\x1b": "escape", "\t": "tab", "\x03": "escape"}.get(char)
+            return char.lower()
 
-        def close(self):
-            pass
-else:
-    class PosixKeys:
-        def __init__(self):
-            import termios
-            import tty
+        yield read
+    else:
+        import select
+        import termios
+        import tty
 
-            self.termios = termios
-            self.fd = sys.stdin.fileno()
-            self.saved = termios.tcgetattr(self.fd)
-            tty.setraw(self.fd)
+        fd = sys.stdin.fileno()
+        saved = termios.tcgetattr(fd)
 
-        def read(self):
-            char = sys.stdin.read(1)
-            if char == "\x1b":
-                sequence = sys.stdin.read(2)
-                return {"[A": "up", "[B": "down", "[C": "right", "[D": "left"}.get(sequence, "escape")
-            return {"\r": "enter", "\n": "enter", "\t": "tab", "\x03": "escape"}.get(char)
+        def read():
+            try:
+                char = os.read(fd, 1)
+            except KeyboardInterrupt:
+                return "\x03"
+            if char != b"\x1b":
+                return char.decode("ascii", errors="ignore").lower() if char else "\x1b"
+            if not select.select([fd], [], [], 0.05)[0]:
+                return "\x1b"
+            if os.read(fd, 1) not in (b"[", b"O"):
+                return None
+            seq = bytearray()
+            while select.select([fd], [], [], 0.05)[0]:
+                byte = os.read(fd, 1)
+                if not byte:
+                    break
+                seq.extend(byte)
+                if b"@" <= byte <= b"~":
+                    break
+            return {b"A": "up", b"B": "down", b"C": "right", b"D": "left"}.get(bytes(seq))
 
-        def close(self):
-            self.termios.tcsetattr(self.fd, self.termios.TCSADRAIN, self.saved)
+        try:
+            tty.setcbreak(fd, termios.TCSANOW)
+            yield read
+        finally:
+            termios.tcsetattr(fd, termios.TCSADRAIN, saved)
 
 
 def plain_panel(selected, devices):
@@ -168,7 +172,10 @@ def plain_panel(selected, devices):
         print(f"{LABELS[key]}：" + " / ".join(f"{i + 1} {choice_text(key, v)}" for i, v in enumerate(values)))
         while True:
             current = values.index(selected[key])
-            answer = input(f"选择 1-{len(values)}（回车保留 {choice_text(key, values[current])}）").strip()
+            try:
+                answer = input(f"选择 1-{len(values)}（回车保留 {choice_text(key, values[current])}）").strip()
+            except EOFError:
+                return None
             if answer == "":
                 break
             if answer.isdigit() and 1 <= int(answer) <= len(values):
@@ -180,54 +187,30 @@ def plain_panel(selected, devices):
     return selected
 
 
-def key_reader():
-    return WindowsKeys() if sys.platform == "win32" else PosixKeys()
-
-
 def run_panel(selected, devices):
     """Let the player pick settings. Returns None when cancelled."""
     keep_valid(selected)
-    if not sys.stdin.isatty():
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
         return plain_panel(selected, devices)
-    reader = key_reader()
     current = 0
-    try:
-        sys.stdout.write("\x1b[?25l")
+    with key_reader() as read, Live(draw(selected, devices, current), screen=True, auto_refresh=False) as view:
         while True:
-            draw(selected, devices, current)
-            key = reader.read()
-            rows = rows_for(selected, devices)
-            current = min(current, len(rows) - 1)
-            name, values = rows[current]
-            if key == "enter":
+            key = read()
+            if key in ("\r", "\n"):
                 return selected
-            if key in (None, "escape"):
+            if key in ("\x1b", "\x03"):
                 return None
-            if key in ("up", "tab"):
-                current = (current - 1) % len(rows)
-            elif key == "down":
-                current = (current + 1) % len(rows)
+            rows = rows_for(selected, devices)
+            name, values = rows[current]
+            if key in ("up", "down", "\t"):
+                current = (current - 1 if key == "up" else current + 1) % len(rows)
             elif key in ("left", "right"):
                 step = -1 if key == "left" else 1
                 selected[name] = values[(values.index(selected[name]) + step) % len(values)]
                 keep_valid(selected)
-    finally:
-        reader.close()
-        sys.stdout.write("\x1b[?25h\x1b[2J\x1b[H")
-        sys.stdout.flush()
-
-
-def enable_ansi():
-    """Turn on escape sequences in classic Windows consoles."""
-    if sys.platform != "win32":
-        return
-    import ctypes
-
-    kernel32 = ctypes.windll.kernel32
-    handle = kernel32.GetStdHandle(-11)
-    mode = ctypes.c_uint32()
-    if kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
-        kernel32.SetConsoleMode(handle, mode.value | 0x0004)
+            else:
+                continue
+            view.update(draw(selected, devices, current), refresh=True)
 
 
 def resolve_device(requested, devices):
@@ -238,85 +221,50 @@ def resolve_device(requested, devices):
     return requested
 
 
-def start(args):
-    for stream in (sys.stdout, sys.stderr):
-        reconfigure = getattr(stream, "reconfigure", None)
-        if not callable(reconfigure):
-            continue
-        try:
-            reconfigure(encoding="utf-8")
-        except (AttributeError, ValueError):
-            pass
-    from . import __main__ as cli
-    from .models import training_device
-    from .prepare import DEFAULT_PROJECT, find_peak_racing, prepare
-    from .scenarios import config
+def describe_progress(batch, spec):
+    from .batch import driver_finished
+    from .checkpoints import saved_step
 
-    devices = accelerators()
-    selected = {
-        "observation": args.observation or "state",
-        "input_mode": args.input_mode or "gamepad",
-        "method": args.method or "m2_bc_ppo",
-        "jobs": str(args.jobs) if args.jobs else "auto",
-        "device": resolve_device(args.device, devices),
-    }
-    if args.choose and not args.resume:
-        enable_ansi()
-        picked = run_panel(selected, devices)
-        if picked is None:
-            print("已取消。")
-            return
-        selected = picked
-    device = training_device(selected["device"])
+    cfg = spec["cfg"]
+    lines = []
+    for key in spec["devices"]:
+        run = batch / key
+        bc = spec["method"] == "m0_bc"
+        saved = saved_step(run, "epoch" if bc else "num_timesteps")
+        if driver_finished(batch, spec, key):
+            status = "已完成"
+        elif (run / "complete.json").is_file():
+            status = "训练已结束，待核对导出"
+        elif saved is not None and not bc:
+            goal = cfg["pilot_updates" if spec["pilot"] else "updates"][-1]
+            status = f"PPO 可从 {saved // cfg['rollout']}/{goal} 轮续训"
+        else:
+            epoch = saved if bc else saved_step(batch / "pretraining" / key, "epoch")
+            status = f"行为克隆可从 {epoch}/{cfg['bc_epochs']} 轮续训" if epoch is not None else "暂无训练检查点"
+        lines.append(f"{key}  {status}")
+    return lines
 
+
+def ask_resume(batch, spec):
+    """Ask whether to continue the newest unfinished batch. Enter continues."""
     print()
-    if args.resume:
-        print("继续训练")
-        print(f"  批次  {Path(args.resume)}")
-        print(f"  车手  {TEXTS[args.input_mode] if args.input_mode else '批次中的全部车手'}")
-        print(f"  设备  {device}")
-    else:
-        print("本次训练")
-        print(f"  观测  {choice_text('observation', selected['observation'])}")
-        print(f"  车手  {TEXTS[selected['input_mode']]}")
-        print(f"  方法  {TEXTS[selected['method']]}")
-        print(f"  设备  {device}")
-        if args.pilot:
-            print("  预算  试训")
-        if args.bc_batch:
-            print(f"  M0 批次  {args.bc_batch}")
-        if args.baseline_batch:
-            print(f"  对照批次  {args.baseline_batch}")
-
-    cfg = {} if args.resume else config(args.config, observation=selected["observation"])
-
-    project = Path(args.project or DEFAULT_PROJECT)
-    if not args.resume and not (project / "simulation.json").exists():
-        source = find_peak_racing()
-        print(f"\n从 Peak Racing 构建训练工程：{source}")
-        prepare(source, project)
-
-    if args.check:
-        from .check import check
-
-        modes = ["keyboard", "gamepad"] if selected["input_mode"] == "both" else [selected["input_mode"]]
-        observations = ("state", "vision") if selected["observation"] == "both" else (selected["observation"],)
-        for obs in observations:
-            check_cfg = config(args.config, observation=obs)
-            for mode in modes:
-                print(f"\n检查模拟器：{TEXTS[obs]} / {TEXTS[mode]}")
-                check(dict(check_cfg, input_mode=mode), project, device)
-        return
-
-    request = SimpleNamespace(
-        resume=Path(args.resume) if args.resume else None,
-        config=args.config, project=args.project, runs=args.runs,
-        method=None if args.resume else selected["method"],
-        seed=args.seed, bc_batch=args.bc_batch, baseline_batch=args.baseline_batch,
-        observation=args.observation if args.resume else selected["observation"],
-        jobs=None if selected["jobs"] == "auto" else int(selected["jobs"]),
-        pilot=args.pilot, input_mode=args.input_mode if args.resume else selected["input_mode"], device=device)
-    try:
-        cli.launch_batch(request, cfg, project)
-    except ValueError as error:
-        raise SystemExit(str(error)) from error
+    print("有一次训练还没完成")
+    print(f"  批次  {batch}")
+    for line in describe_progress(batch, spec):
+        print(f"  {line}")
+    print()
+    print("  [Enter] 接着训练    [N] 开始新的训练    [Esc] 取消")
+    interactive = sys.stdin.isatty()
+    with key_reader() if interactive else nullcontext(sys.stdin.readline) as read:
+        while True:
+            key = read()
+            if not interactive:
+                if not key:
+                    return "cancel"
+                key = key.rstrip("\r\n").lower() or "\r"
+            if key in ("\r", "\n"):
+                return "resume"
+            if key == "n":
+                return "new"
+            if key in ("\x1b", "\x03"):
+                return "cancel"

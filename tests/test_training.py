@@ -13,8 +13,9 @@ from peak_racing.demos import load_dataset
 from peak_racing.env import RacingEnv
 from peak_racing.models import copy_actor, export_actor, new_ppo, training_device, verify_export
 from peak_racing.prepare import REVISION
-from peak_racing.scenarios import COURSES, METHODS, Sampler, config, evaluation_cases
-from peak_racing.train import checkpoint, restore_rng
+from peak_racing import METHODS
+from peak_racing.scenarios import COURSES, Sampler, config, evaluation_cases
+from peak_racing.checkpoints import checkpoint, restore_rng
 
 
 class TrainingContracts(unittest.TestCase):
@@ -134,7 +135,7 @@ class TrainingContracts(unittest.TestCase):
         env = TimedVector(DummyVecEnv([ShortRace]))
         try:
             model = new_ppo(env, cfg, 17, "cpu", "m1_ppo")
-            stats = RolloutStats()
+            stats = RolloutStats(1, 1, 16)
             start = time.perf_counter()
             model.learn(16, callback=stats)
             seconds = time.perf_counter() - start
