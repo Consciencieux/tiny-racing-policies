@@ -156,7 +156,7 @@ def _assess(run, spec, model: TrainedPPO, update, kind, stack):
     if gate:
         reference_cfg = dict(cfg, observation="state")
         teacher, teacher_source = teacher_reference(cache, source_folder, lambda: evaluate(
-            reference_cfg, project, "expert", None, "validation", cfg["validation_episodes"], solo_only=True, on_progress=report("教师配速")))
+            reference_cfg, project, "expert", None, "validation", cfg["validation_episodes"], solo_only=True, on_progress=report("专家圈速基准")))
         if teacher_source == "simulator":
             teacher_runs.extend(teacher)
 
@@ -220,7 +220,7 @@ def _assess(run, spec, model: TrainedPPO, update, kind, stack):
                 reference = cache.with_name(f"corner_teacher_{identity}.json")
                 before = time.perf_counter()
                 teacher_corners, corner_source = teacher_reference(reference, source_folder, lambda: corner_probes(
-                    dict(cfg, observation="state"), project, "expert", None, range(3), on_progress=report("教师慢弯")))
+                    dict(cfg, observation="state"), project, "expert", None, range(3), on_progress=report("专家过弯基准")))
                 if corner_source == "simulator":
                     teacher_runs.extend(teacher_corners)
                 teacher_seconds += time.perf_counter() - before
@@ -234,8 +234,8 @@ def _assess(run, spec, model: TrainedPPO, update, kind, stack):
                 model.corner_probe_index = slot + 1
                 corner_practice = dict(episodes=probes, comparisons=model.corner_history, weak_corners=model.weak_corners)
         model.pace_ready = pace["ready"]
-        console.log("配速验证 " + ("达标" if model.pace_ready else "继续基础驾驶") + "  " + "  ".join(
-            f"{track} " + ("无可比圈" if block.get("lap_ratio") is None else f"圈时比 {block['lap_ratio']:.2f}")
+        console.log("圈速验证：" + ("已达标" if model.pace_ready else "未达标（继续基础阶段训练）") + "  " + "  ".join(
+            f"{track} " + ("无有效完圈" if block.get("lap_ratio") is None else f"圈速比 {block['lap_ratio']:.2f}")
             for track, block in pace["tracks"].items()))
     score = driving_score(rows, straights, pace)
     report_timing = timing(rows)

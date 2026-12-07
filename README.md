@@ -52,7 +52,7 @@ uv run python -m peak_racing start --check --input-mode both --device cpu
 
 ## 启动训练
 
-Windows 双击 `train.cmd`，Linux 和 macOS 运行 `./train.sh` 打开设置面板。用方向键选择观测、车手、训练方法、同时训练的车手数和计算设备，回车开始训练。最近一次训练还没完成时，面板先询问是接着训练还是重新开始。默认选中 256 维数值、手柄、示范预训练后 PPO 微调（`m2_bc_ppo`）和种子 11。
+Windows 双击 `train.cmd`，Linux 和 macOS 运行 `./train.sh` 打开设置面板。用方向键选择观测方式、控制方式、训练方法、并行数量和计算设备，回车开始训练。最近一次训练还没完成时，面板先询问是接着训练还是重新开始。默认选中 256 维数值、手柄、示范预训练后 PPO 微调（`m2_bc_ppo`）和种子 11。
 
 带参数运行会直接采用所给选项，加 `--choose` 可先在面板中调整。用 `--pilot` 创建独立的试训批次。
 

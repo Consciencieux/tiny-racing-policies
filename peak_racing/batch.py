@@ -358,7 +358,7 @@ def run_batch(batch, device, modes=None, *, observation=None, jobs=None):
             return
         concurrency = min(jobs or planned, len(selected))
         if concurrency > 1:
-            print(f"同时训练 {concurrency} 个车手", flush=True)
+            print(f"同时训练 {concurrency} 个模型", flush=True)
         for key in selected:
             n = spec["devices"][key].get("envs", spec["cfg"]["envs"])
             print(f"  {key}  {n} 个采样环境", flush=True)

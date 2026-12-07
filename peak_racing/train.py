@@ -145,7 +145,7 @@ def train_bc(run, spec, device, resume):
             checkpoint(model, run, "latest")
         elapsed_before = getattr(model, "active_seconds", 0.) if resume else 0.
         while model.epoch < cfg["bc_epochs"] and model.bad_epochs < cfg["bc_patience"]:
-            stage = f"行为克隆 {model.epoch + 1}/{cfg['bc_epochs']} 轮，示范批次"
+            stage = f"模仿预训练：第 {model.epoch + 1}/{cfg['bc_epochs']} 轮"
             console.progress(0, len(training), stage)
             model.policy.set_training_mode(True)
             start = time.perf_counter()
@@ -219,7 +219,7 @@ class TimedVector(VecEnvWrapper):
 class RolloutStats(BaseCallback):
     def __init__(self, current, goal, budget):
         super().__init__()
-        self.stage = f"PPO {current}/{goal}，采样决策"
+        self.stage = f"第 {current}/{goal} 轮：采集驾驶对局"
         self.budget = budget
         self.parts = np.zeros(7)
         self.physics_steps = self.saturated = 0
@@ -232,7 +232,7 @@ class RolloutStats(BaseCallback):
         self.started = time.perf_counter()
 
     def _on_rollout_end(self):
-        console.status(self.stage.replace("采样决策", "更新策略"))
+        console.status(self.stage.replace("采集驾驶对局", "更新模型"))
         if self.model.device.type == "cuda":
             torch.cuda.synchronize(self.model.device)
         self.rollout_seconds = time.perf_counter() - self.started
@@ -318,7 +318,7 @@ def prepare_ppo(run, spec, device, env, model, resume, parent, ends, timer_start
         restore_rng(model)
     model.worker_states = env.env_method("sampler_state")
     if (method == "m2_bc_ppo" or spec.get("baseline_source")) and parent is None:
-        console.status("核对示范模型" if method == "m2_bc_ppo" else "核对对照模型")
+        console.status("验证初始模仿模型" if method == "m2_bc_ppo" else "验证基准模型")
         assess(run, spec, model, 0)
         fast_track = False
         if method == "m2_bc_ppo" and cfg.get("straight_validation", False):
@@ -352,7 +352,7 @@ def learn_rollout(run, env, model, current, goal, batch, lr):
             saturation=stats.saturated / batch,
             **dict(zip(("progress", "time", "offtrack", "contact", "action_change", "completion", "failure"),
                        stats.parts, strict=True))))
-    console.status(f"PPO {current}/{goal} 轮策略已更新，累计 {model.num_timesteps} 决策，用时 {seconds:.1f} 秒")
+    console.status(f"第 {current}/{goal} 轮更新完成（累计 {model.num_timesteps} 步，耗时 {seconds:.1f} 秒）")
 
 
 def train_ppo(run, spec, device, resume):

@@ -18,13 +18,13 @@ def input_modes(value):
 def resume_spec(args):
     if (any(v is not None for v in (args.config, args.project, args.runs, args.method, args.seed, args.bc_batch, args.baseline_batch))
             or args.pilot):
-        raise ValueError("续训使用批次中已保存的配置")
+        raise ValueError("继续训练会沿用原批次配置，请不要同时传入 --config、--method、--seed 等新建参数")
     manifest = Path(args.resume) / "experiment.json"
     if not manifest.is_file():
         raise ValueError(f"找不到这个训练批次：{args.resume}")
     spec = json.loads(manifest.read_text(encoding="utf-8"))
     if not isinstance(spec, dict) or not all(k in spec for k in ("cfg", "devices", "batch_id", "project")):
-        raise ValueError(f"请选择训练批次目录：{args.resume}")
+        raise ValueError(f"该目录不是有效的训练批次（缺少 experiment.json）：{args.resume}")
     return spec
 
 
@@ -49,7 +49,7 @@ def launch_batch(args, cfg, project):
     try:
         batch.run_batch(path, args.device, **filters)
     except Timeout:
-        raise ValueError(f"这个批次还在训练，先关掉那个训练窗口：{path}") from None
+        raise ValueError(f"该批次正在另一个窗口中训练，请先关闭后再试：{path}") from None
 
 
 def start(args):

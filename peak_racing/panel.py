@@ -12,14 +12,14 @@ from rich.text import Text
 
 from . import METHODS
 
-LABELS = {"observation": "观测", "input_mode": "车手", "method": "方法", "device": "设备", "jobs": "同时训练"}
+LABELS = {"observation": "观测方式", "input_mode": "控制方式", "method": "训练方法", "device": "计算设备", "jobs": "并行数量"}
 TEXTS = {
     "state": "256 维数值",
     "vision": "纯视觉画面",
     "keyboard": "键盘",
     "gamepad": "手柄",
     "both": "键盘 + 手柄",
-    "1": "1 个车手", "2": "2 个车手", "4": "4 个车手",
+    "1": "同时练 1 个", "2": "同时练 2 个", "4": "同时练 4 个",
     "m0_bc": "M0 从示范克隆",
     "m1_ppo": "M1 从零开始 PPO",
     "m2_bc_ppo": "M2 示范后微调",
@@ -30,14 +30,14 @@ TEXTS = {
     "cpu": "CPU",
 }
 HINTS = {
-    "observation": {"state": "256 维读取车辆状态", "vision": "只读取追尾画面", "both": "两种观测各自训练模型"},
+    "observation": {"state": "读取车辆速度、姿态与赛道边界等 256 维数值", "vision": "只读取追尾画面", "both": "两种观测各自训练模型"},
     "input_mode": {
-        "keyboard": "键盘输入分开训练，用按键序列开车",
-        "gamepad": "手柄输入分开训练，用连续转向和踏板",
-        "both": "同一批次分别训练键盘和手柄车手",
+        "keyboard": "训练使用键盘（离散按键）开车的 AI",
+        "gamepad": "训练使用手柄（连续转向与油门刹车）开车的 AI",
+        "both": "同时分别训练键盘版和手柄版两个 AI",
     },
-    "jobs": {"auto": "按车手数量和采样环境预算安排并行", "1": "逐个完成车手训练",
-             "2": "最多两个车手同时训练", "4": "最多四个车手同时训练"},
+    "jobs": {"auto": "根据待训模型数和电脑资源自动安排并行", "1": "逐个完成模型训练",
+             "2": "最多两个模型同时训练", "4": "最多四个模型同时训练"},
     "method": {
         "m0_bc": "直接克隆示范动作，通常在 PPO 之前运行",
         "m1_ppo": "不读示范，从随机策略开始学习",
@@ -48,7 +48,7 @@ HINTS = {
         "auto": "自动使用这台机器上可用的加速器",
         "cuda": "用 NVIDIA 显卡训练",
         "mps": "用 Apple 芯片的 GPU 训练",
-        "cpu": "只用处理器训练，速度最慢",
+        "cpu": "仅用 CPU 训练（速度较慢）",
     },
 }
 
@@ -101,15 +101,21 @@ def keep_valid(selected):
         selected["method"] = "m2_bc_ppo"
 
 
+def _display_width(text):
+    return sum(2 if ord(ch) > 0x7f else 1 for ch in text)
+
+
 def draw(selected, devices, current):
     rows = rows_for(selected, devices)
-    lines = ["", "  Peak Racing：车手训练", ""]
+    width = max(_display_width(LABELS[key]) for key, _ in rows)
+    lines = ["", "  Peak Racing：赛车 AI 训练", ""]
     for index, (key, _) in enumerate(rows):
-        line = f"  {'>' if index == current else ' '} {LABELS[key]}    {choice_text(key, selected[key])}"
+        label = LABELS[key] + " " * (width - _display_width(LABELS[key]))
+        line = f"  {'>' if index == current else ' '} {label}    {choice_text(key, selected[key])}"
         lines.append(line)
     key, _ = rows[current]
     lines += ["", f"  {HINTS[key][selected[key]]}", "",
-              "  ↑ ↓ 换行   ← → 切换   Enter 开始   Esc 退出"]
+              "  ↑↓ 切换设置项   ←→ 调整选项   Enter 开始   Esc 退出"]
     return Text("\n".join(lines), no_wrap=True, overflow="ellipsis")
 
 
@@ -234,10 +240,10 @@ def describe_progress(batch, spec):
         if driver_finished(batch, spec, key):
             status = "已完成"
         elif (run / "complete.json").is_file():
-            status = "训练已结束，待核对导出"
+            status = "训练已完成，待导出模型"
         elif saved is not None and not bc:
             goal = cfg["pilot_updates" if spec["pilot"] else "updates"][-1]
-            status = f"PPO 可从 {saved // cfg['rollout']}/{goal} 轮续训"
+            status = f"强化学习：已完成 {saved // cfg['rollout']}/{goal} 轮"
         else:
             epoch = saved if bc else saved_step(batch / "pretraining" / key, "epoch")
             status = f"行为克隆可从 {epoch}/{cfg['bc_epochs']} 轮续训" if epoch is not None else "暂无训练检查点"
@@ -248,8 +254,8 @@ def describe_progress(batch, spec):
 def ask_resume(batch, spec):
     """Ask whether to continue the newest unfinished batch. Enter continues."""
     print()
-    print("有一次训练还没完成")
-    print(f"  批次  {batch}")
+    print("检测到上次训练尚未完成")
+    print(f"  训练目录：{batch}")
     for line in describe_progress(batch, spec):
         print(f"  {line}")
     print()
