@@ -38,14 +38,16 @@ class Dashboard:
 
     def __rich_console__(self, console, options):
         table = Table.grid(padding=(0, 1))
+        count_width = max((len(event.count) for event in self.rows.values()), default=0)
         for event in self.rows.values():
             cells: list[RenderableType] = [
-                Text(event.count, no_wrap=True),
+                Text(event.count.rjust(count_width), no_wrap=True),
                 Text(event.driver, no_wrap=True),
                 Text(event.text, no_wrap=True, overflow="ellipsis"),
             ]
-            if options.max_width >= 60 and event.total:
-                cells.append(ProgressBar(event.total, event.current, width=16))
+            if options.max_width >= 60:
+                bar = ProgressBar(event.total, event.current, width=16) if event.total else Text(" " * 16)
+                cells.append(bar)
             table.add_row(*cells)
         yield table
 
@@ -58,9 +60,12 @@ class Dashboard:
                 if self.transcript:
                     self.transcript.write(line + "\n")
                     self.transcript.flush()
+                prev = self.rows.get(event.driver)
                 if event.kind != "log":
                     self.rows[event.driver] = event
-                if event.kind == "log" or not self.output.is_terminal:
+                milestone = (prev is None or prev.text != event.text
+                             or (event.total and event.current >= event.total))
+                if event.kind == "log" or (not self.output.is_terminal and milestone):
                     self.output.print(Text(line), soft_wrap=True)
             yield receive
 

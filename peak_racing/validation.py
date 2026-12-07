@@ -262,4 +262,5 @@ def record_full_result(run, spec, model, update, rows, pace, score, trial_score)
     model.best_score = list(score)
     model.selected_at = update
     checkpoint(model, run, "selected")
+    console.log(f"第 {update} 轮评估：刷新最佳模型")
     return True

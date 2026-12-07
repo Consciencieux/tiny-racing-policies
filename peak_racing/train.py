@@ -187,7 +187,7 @@ def train_bc(run, spec, device, resume):
                               holdout_mse=squared / (2 * len(data["holdout"])), seconds=elapsed,
                               fit_seconds=fit_seconds, holdout_seconds=holdout_seconds, validation_seconds=validation_seconds))
             checkpoint(model, run, "latest")
-            console.progress(model.epoch, cfg["bc_epochs"], f"损失 {total_loss / len(data['train']):.4f}  {elapsed:.1f}秒")
+            console.log(f"模仿预训练 第 {model.epoch}/{cfg['bc_epochs']} 轮完成：损失 {total_loss / len(data['train']):.4f}，耗时 {elapsed:.1f} 秒")
         checkpoint(model, run, "final")
         save_json(run / "complete.json", dict(epochs=model.epoch, selected=model.selected_at,
                   quick_checks=getattr(model, "quick_checks", 0), last_full_epoch=getattr(model, "last_full_update", None),
@@ -352,7 +352,7 @@ def learn_rollout(run, env, model, current, goal, batch, lr):
             saturation=stats.saturated / batch,
             **dict(zip(("progress", "time", "offtrack", "contact", "action_change", "completion", "failure"),
                        stats.parts, strict=True))))
-    console.status(f"第 {current}/{goal} 轮更新完成（累计 {model.num_timesteps} 步，耗时 {seconds:.1f} 秒）")
+    console.log(f"第 {current}/{goal} 轮更新完成（累计 {model.num_timesteps} 步，耗时 {seconds:.1f} 秒）")
 
 
 def train_ppo(run, spec, device, resume):
